@@ -270,6 +270,7 @@
     <ClCompile Include="src\comm.cpp">
     </ClCompile>
     <ClCompile Include="src\CriticalSection.cpp" />
+    <ClCompile Include="src\discimage.cpp" />
     <ClCompile Include="src\DecodeALU.cpp">
     </ClCompile>
     <ClCompile Include="src\DecodeECU.cpp">
@@ -399,6 +400,7 @@
     <ClInclude Include="external\miniaudio.h" />
     <ClInclude Include="third_party\libchdr\include\libchdr\chd.h" />
     <ClInclude Include="src\archive.h" />
+    <ClInclude Include="src\discimage.h" />
     <ClInclude Include="external\glew-2.3.1\include\GL\glew.h" />
     <ClInclude Include="external\glew-2.3.1\include\GL\wglew.h" />
     <ClInclude Include="external\xxh3.h" />

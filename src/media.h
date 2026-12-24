@@ -84,6 +84,8 @@ void MediaGetInfo(MPE &mpe);
 void MediaOpen(MPE &mpe);
 void MediaClose(MPE &mpe);
 void MediaRead(MPE &mpe);
+// Waits for the read that MediaRead may have left running on another thread
+void MediaFinishReadAhead();
 void MediaWrite(MPE &mpe);
 void MediaShutdownMPE(MPE &mpe);
 void MediaInitMPE(MPE &mpe);

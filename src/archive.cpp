@@ -11,7 +11,6 @@
   #include <ftw.h>
 #endif
 
-#include "libchdr/chd.h"
 #include "miniz.h"
 
 #ifdef _WIN32
@@ -159,92 +158,6 @@ std::string MakeTempDir()
   char* dir = mkdtemp(&tmpl[0]);
   return dir ? std::string(dir) : std::string();
 #endif
-}
-
-// Decompress a CHD-DVD into a plain ISO under tempDir using vendored libchdr
-// (third_party/libchdr/). NUON discs are single-track DVD-Video, so the CHD
-// hunks decompress straight into 2048-byte-sector ISO data that
-// ISO9660Reader opens unchanged.
-//
-// A CHD made with "chdman createcd" is laid out differently, and people do
-// make them that way from NUON images: every sector is a 2448-byte CD frame
-// (2352 bytes of sector, then 96 of subcode), with the 2048 bytes of data
-// either at the start of the frame (a "cooked" MODE1 track, which is what
-// createcd makes from an .iso) or after a 16-byte header (raw MODE1), or a
-// 24-byte one (raw MODE2 form 1). Those are unpacked to the same plain ISO,
-// a frame at a time; the raw kinds are recognised by their sync pattern. Returns
-// the path to the produced ISO, or "" on failure. The caller is responsible
-// for adding the path to g_tempPaths so it gets cleaned up on shutdown.
-std::string ExtractChdToIso(const char* chdPath, const std::string& tempDir)
-{
-  chd_file* chd = nullptr;
-  const chd_error openErr = chd_open(chdPath, CHD_OPEN_READ, nullptr, &chd);
-  if (openErr != CHDERR_NONE) {
-    fprintf(stderr, "chd_open(%s) failed: %s\n", chdPath, chd_error_string(openErr));
-    return std::string();
-  }
-
-  const chd_header* hdr = chd_get_header(chd);
-  if (!hdr || hdr->hunkbytes == 0 || hdr->logicalbytes == 0) {
-    fprintf(stderr, "chd_get_header(%s) returned an unusable header\n", chdPath);
-    chd_close(chd);
-    return std::string();
-  }
-
-  const std::string isoPath = tempDir + PATH_SEP + "extracted.iso";
-  FILE* out = fopen(isoPath.c_str(), "wb");
-  if (!out) {
-    fprintf(stderr, "Cannot create %s\n", isoPath.c_str());
-    chd_close(chd);
-    return std::string();
-  }
-
-  // CD frames, when the unit is one and the hunks hold whole ones.
-  constexpr uint32_t kCdFrame = 2448, kSector = 2048;
-  const bool bCdFrames = hdr->unitbytes == kCdFrame && (hdr->hunkbytes % kCdFrame) == 0;
-
-  std::vector<uint8_t> hunk(hdr->hunkbytes);
-  uint64_t remaining = hdr->logicalbytes;
-  for (uint32_t i = 0; i < hdr->hunkcount && remaining > 0; i++) {
-    const chd_error readErr = chd_read(chd, i, hunk.data());
-    if (readErr != CHDERR_NONE) {
-      fprintf(stderr, "chd_read(hunk %u) failed: %s\n", i, chd_error_string(readErr));
-      fclose(out);
-      chd_close(chd);
-      return std::string();
-    }
-    if (bCdFrames) {
-      static const uint8_t sync[12] = { 0x00,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0x00 };
-      for (uint32_t f = 0; f + kCdFrame <= hdr->hunkbytes && remaining >= kCdFrame; f += kCdFrame, remaining -= kCdFrame) {
-        const uint8_t* frame = hunk.data() + f;
-        const uint32_t dataAt = memcmp(frame, sync, sizeof(sync)) != 0 ? 0 : (frame[15] == 2 ? 24 : 16);
-        if (fwrite(frame + dataAt, 1, kSector, out) != kSector) {
-          fprintf(stderr, "Short write to %s\n", isoPath.c_str());
-          fclose(out);
-          chd_close(chd);
-          return std::string();
-        }
-      }
-      if (remaining < kCdFrame) remaining = 0;
-      continue;
-    }
-    // Last hunk may overshoot logicalbytes; clip to the declared size so the
-    // produced ISO matches the original byte-for-byte.
-    const size_t writeBytes = (remaining < hdr->hunkbytes) ? (size_t)remaining : hdr->hunkbytes;
-    if (fwrite(hunk.data(), 1, writeBytes, out) != writeBytes) {
-      fprintf(stderr, "Short write to %s\n", isoPath.c_str());
-      fclose(out);
-      chd_close(chd);
-      return std::string();
-    }
-    remaining -= writeBytes;
-  }
-
-  fclose(out);
-  chd_close(chd);
-  fprintf(stderr, "Extracted CHD%s: %s -> %s (%llu bytes in the CHD)\n", bCdFrames ? " (CD frames)" : "",
-          chdPath, isoPath.c_str(), (unsigned long long)hdr->logicalbytes);
-  return isoPath;
 }
 
 // ZIP handling via miniz, on every platform (it's linked in everywhere for libchdr's zlib codec anyway).
@@ -484,18 +397,19 @@ std::string ResolveGameFile(const char* inputPath)
   if (!inputPath || !*inputPath) return std::string();
   const std::string input(inputPath);
 
-  // CHD: decompress to a temp ISO with the vendored libchdr and then handle
-  // the produced ISO exactly like a regular ISO input. Same code path on
-  // Windows and Linux; on Linux we deliberately skip the FUSE-mount path (no
-  // point mounting a flat ISO we just produced).
+  // Not left over from the previous game: MediaRead() would find its files there
+  g_ISOPath.clear();
+  g_ISOPrefix.clear();
+  CloseDiscImage();
+
+  // CHD: read in place like an ISO, a hunk decompressed when something in it
+  // is wanted (see discimage.h), so only the boot file is written out. No
+  // FUSE fallback on Linux: nothing there mounts a CHD.
   if (IsChdPath(input)) {
     const std::string tempDir = MakeTempDir();
     if (tempDir.empty()) return std::string();
     g_tempPaths.push_back(tempDir);
-    const std::string iso = ExtractChdToIso(inputPath, tempDir);
-    if (iso.empty()) return std::string();
-    g_tempPaths.push_back(iso);
-    return ExtractIsoBootAndArmDataReads(iso.c_str(), tempDir);
+    return ExtractIsoBootAndArmDataReads(inputPath, tempDir);
   }
 
   // ISO and ZIP are read in-process on every platform: the ISO9660 reader, and miniz
@@ -540,6 +454,7 @@ std::string ResolveGameFile(const char* inputPath)
 
 void CleanupArchives()
 {
+  CloseDiscImage();
 #ifdef _WIN32
   for (auto it = g_tempPaths.rbegin(); it != g_tempPaths.rend(); ++it) {
     // SHFileOperationA needs a double-NUL-terminated source string.

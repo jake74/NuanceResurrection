@@ -495,7 +495,7 @@ static uint32 ReadDiscBlocks(const std::string &fileName, const uint32 startbloc
   }
   else
   {
-    // Fall back to reading directly from the ISO image
+    // Fall back to reading directly from the disc image
     extern std::string g_ISOPath;
     extern std::string g_ISOPrefix;
     if(!g_ISOPath.empty())
@@ -511,18 +511,9 @@ static uint32 ReadDiscBlocks(const std::string &fileName, const uint32 startbloc
         uint32_t lba, fsize;
         if(isoReader.findFile(isoPath.c_str(), lba, fsize))
         {
-          FILE* isoFp = ISO_FOPEN(g_ISOPath.c_str(), "rb");
-          if(isoFp)
-          {
-            // int64_t rather than off64_t: the latter is a glibc type that
-            // macOS does not have (its off_t is already 64-bit), and ISO_FSEEK
-            // casts to whatever the platform's seek function takes anyway.
-            const int64_t byteOffset = (int64_t)lba * 2048 + (int64_t)startblock * BLOCK_SIZE_DVD;
-            ISO_FSEEK(isoFp, byteOffset, SEEK_SET);
-            readCount = (uint32)fread(dst, BLOCK_SIZE_DVD, blockcount, isoFp);
-            fclose(isoFp);
-            ioAttempted = true;
-          }
+          const uint64_t byteOffset = (uint64_t)lba * 2048 + (uint64_t)startblock * BLOCK_SIZE_DVD;
+          readCount = (uint32)(isoReader.read(byteOffset, dst, (size_t)blockcount * BLOCK_SIZE_DVD) / BLOCK_SIZE_DVD);
+          ioAttempted = true;
         }
         isoReader.close();
       }
@@ -548,6 +539,12 @@ struct ReadAhead
   std::vector<uint8_t> data;
   std::future<void> task;
 } g_readAhead;
+}
+
+void MediaFinishReadAhead()
+{
+  if(g_readAhead.task.valid())
+    g_readAhead.task.wait();
 }
 
 void MediaRead(MPE &mpe)

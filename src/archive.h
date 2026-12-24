@@ -9,11 +9,11 @@
 // If the input is an ISO/IMG, ZIP (on Linux also 7z,RAR,etc.) or CHD, the
 // archive is opened/mounted/extracted and the NUON boot file
 // (nuon.run / NUON.CD / cd_app.cof) is extracted to a temp location whose
-// path is returned. CHD support requires MAME's `chdman` on PATH.
+// path is returned.
 //
-// For ISO inputs (or ZIPs containing an ISO), this function also sets the
+// For ISO and CHD inputs (or ZIPs containing an ISO), this function also sets the
 // g_ISOPath / g_ISOPrefix globals so that media.cpp's MediaRead() can read
-// runtime data files directly from the ISO at their original LBAs without
+// runtime data files directly from the image at their original LBAs without
 // having to extract the entire disc
 //
 // Returns an empty string if extraction failed or no boot file could be found

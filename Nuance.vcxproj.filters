@@ -69,6 +69,9 @@
     <ClCompile Include="third_party\libchdr\deps\zstd-1.5.7\zstddeclib.c">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="src\discimage.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="src\archive.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -507,6 +510,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="third_party\libchdr\include\libchdr\chd.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="src\discimage.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="src\archive.h">

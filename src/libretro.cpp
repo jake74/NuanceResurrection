@@ -43,6 +43,7 @@
 #include "timer.h"
 #include "Bios.h"
 #include "archive.h"
+#include "media.h"
 #include "NativeCodeCache.h"
 
 extern unsigned perfVidSyncCalls, perfVidChangeBaseCalls, perfVidSyncFields; // video.cpp
@@ -998,6 +999,7 @@ bool retro_load_game_special(unsigned, const struct retro_game_info*, size_t) { 
 void retro_unload_game(void)
 {
     StopEmuThread();
+    MediaFinishReadAhead(); // before the next game's image takes the place of this one's
     nuonEnv.flashEEPROM.SaveIfChanged();
     t3kScores::Tick(true);
     bRun = false;

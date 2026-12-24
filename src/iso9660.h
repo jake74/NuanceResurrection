@@ -1,4 +1,4 @@
-// Minimal ISO9660 reader - reads files from ISO image without mounting
+// Minimal ISO9660 reader - reads files from a disc image (plain or CHD, see discimage.h) without mounting
 // Supports reading from a file within a FUSE-mounted ZIP
 #ifndef ISO9660_H
 #define ISO9660_H
@@ -16,22 +16,14 @@
 #define logout(x) fprintf(stderr,x)
 #endif
 
-#if defined(_MSC_VER)
-#define ISO_FOPEN fopen
-#define ISO_FSEEK(f, off, w) _fseeki64(f, (__int64)(off), w)
-#elif defined(__i386__) || defined(_M_IX86)
-#define ISO_FOPEN fopen64
-#define ISO_FSEEK(f, off, w) fseeko64(f, (off64_t)(off), w)
-#else
-#define ISO_FOPEN fopen
-#define ISO_FSEEK(f, off, w) fseeko(f, (off_t)(off), w)
-#endif
 #include <cstring>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 #include <cstddef>
+
+#include "discimage.h"
 
 using ssize_type = std::make_signed_t<size_t>;
 
@@ -43,7 +35,7 @@ struct ISO9660Entry {
 };
 
 class ISO9660Reader final {
-    FILE* fp;
+    std::shared_ptr<DiscImage> image;
     uint32_t rootLBA;
     uint32_t rootSize;
 
@@ -52,8 +44,7 @@ class ISO9660Reader final {
     std::vector<ISO9660Entry> readDir(uint32_t lba, uint32_t size) {
         std::vector<ISO9660Entry> entries;
         std::vector<uint8_t> buf(size);
-        ISO_FSEEK(fp, (long long)lba * 2048, SEEK_SET);
-        fread(buf.data(), 1, size, fp);
+        image->read((uint64_t)lba * 2048, buf.data(), size);
 
         uint32_t pos = 0;
         while (pos < size) {
@@ -91,17 +82,15 @@ class ISO9660Reader final {
     }
 
 public:
-    ISO9660Reader() : fp(nullptr), rootLBA(0), rootSize(0) {}
-    ~ISO9660Reader() { close(); }
+    ISO9660Reader() : rootLBA(0), rootSize(0) {}
 
     bool open(const char* isoPath) {
-        fp = ISO_FOPEN(isoPath, "rb");
-        if (!fp) { char o[1024]; sprintf(o, "ISO9660: cannot open %s (errno=%d)\n", isoPath, errno); logout(o); return false; }
+        image = OpenDiscImage(isoPath);
+        if (!image) { char o[1024]; sprintf(o, "ISO9660: cannot open %s (errno=%d)\n", isoPath, errno); logout(o); return false; }
 
         // Read primary volume descriptor at sector 16
         uint8_t pvd[2048];
-        ISO_FSEEK(fp, 16 * 2048, SEEK_SET);
-        if (fread(pvd, 1, 2048, fp) != 2048) { char o[1024]; sprintf(o, "ISO9660: cannot read PVD\n"); logout(o); close(); return false; }
+        if (image->read(16 * 2048, pvd, 2048) != 2048) { char o[1024]; sprintf(o, "ISO9660: cannot read PVD\n"); logout(o); close(); return false; }
         if (pvd[0] != 1 || memcmp(&pvd[1], "CD001", 5) != 0) { char o[1024]; sprintf(o, "ISO9660: invalid PVD signature\n"); logout(o); close(); return false; }
 
         // Root directory record at offset 156
@@ -113,11 +102,14 @@ public:
         return true;
     }
 
-    void close() { if (fp) { fclose(fp); fp = nullptr; } }
+    void close() { image.reset(); }
+
+    // Read from a byte offset in the image; returns the bytes read
+    size_t read(uint64_t offset, void* dst, size_t size) { return image ? image->read(offset, dst, size) : 0; }
 
     // Find a file by path (case-insensitive), return true and fill lba/size
     bool findFile(const char* path, uint32_t& outLBA, uint32_t& outSize) {
-        if (!fp) return false;
+        if (!image) return false;
 
         uint32_t curLBA = rootLBA, curSize = rootSize;
         std::string spath(path);
@@ -170,14 +162,15 @@ public:
         FILE* out = fopen(destPath, "wb");
         if (!out) { char o[1024]; sprintf(o, "ISO9660: cannot create %s\n", destPath); logout(o); return false; }
 
-        ISO_FSEEK(fp, (long long)lba * 2048, SEEK_SET);
+        uint64_t offset = (uint64_t)lba * 2048;
         ssize_type remaining = size;
         while (remaining > 0) {
             uint8_t buf[65536];
             ssize_type chunk = remaining < sizeof(buf) ? remaining : sizeof(buf);
-            size_t rd = fread(buf, 1, chunk, fp);
+            size_t rd = image->read(offset, buf, chunk);
             if (rd == 0) break;
             fwrite(buf, 1, rd, out);
+            offset += rd;
             remaining -= rd;
         }
         fclose(out);
@@ -186,7 +179,7 @@ public:
 
     // List root or given directory
     std::vector<ISO9660Entry> listDir(const char* dirPath = nullptr) {
-        if (!fp) return {};
+        if (!image) return {};
         if (!dirPath || dirPath[0] == '\0' || strcmp(dirPath, "/") == 0)
             return readDir(rootLBA, rootSize);
 
