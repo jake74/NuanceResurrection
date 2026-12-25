@@ -108,6 +108,35 @@ and 12 s in the background work.
 Switches: `NUANCE_MPE_NAP` (1000 us; 0 is off), `NUANCE_MPE3_NAP` (50),
 `NUANCE_MPE_LIMIT_NAP` (100), `NUANCE_MPE_ROUNDS` (2).
 
+## Merlin Racing's freeze (2026-12-25)
+
+Merlin Racing froze in a race in roughly one run of five (105 s each). It looked
+like the naps, as 14 runs without them were fine, but that was luck: the
+fault is older than the threads.
+
+MPE3, which runs the game, had crashed. The game's matrix functions
+(0x8005DB70 to 0x8005E0xx) keep the caller's r12-r27 just below r31, the C
+stack pointer, without moving it. That is safe on the console, whose BIOS
+gives interrupt code a C stack of its own (`vmlabs_bios2.dis`, 8078c034). Here
+two things used the game's r31, and wrote over those registers when they came
+at that moment:
+
+- the callback of a disc read (`TickMediaCallbacks`, `src/media.cpp`);
+- the user's interrupt handlers, called by `bios.cof`. The handlers are now
+  patched when the file is loaded (`PatchInterruptStacks`, `src/bios.cpp`).
+
+Both now have stacks of their own in reserved BIOS memory (`src/Bios.h`). With
+a test build that held the callback or interrupt back until the game was in
+one of those functions, the old code froze in 4 of 4 runs (callback) and 6 of 7
+that were hit (interrupt), the new in none of 10. Without that: none of 15 runs. Tempest
+3000 drew the same number of frames before and after; Ballistic, Iron Soldier 3
+and Space Invaders XL run as before.
+
+Still open: with a frame rate limit Merlin Racing does not get past its first
+screens, with or without threads. It asks for the field counter many times a
+frame while it waits, and the limit in `VidSync` holds each call as if it were
+a frame.
+
 ## Not done or not known
 
 - Only Tempest 3000 was run. Other games may depend on the order of turns.

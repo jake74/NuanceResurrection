@@ -199,6 +199,7 @@ void TickMediaCallbacks(MPE &mpe)
 
       mpe.regs[0] = top.cbR0;
       mpe.regs[1] = top.cbR1;
+      mpe.regs[31] = MEDIA_CB_C_STACK_TOP; // one is enough, as only one callback is in flight at a time
       mpe.rz      = MEDIA_CB_SHIM_ADDRESS;
       mpe.pcexec  = top.callback;
 

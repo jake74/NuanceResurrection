@@ -563,6 +563,55 @@ void BiosPoll(MPE &mpe)
   mpe.regs[0] = 0;
 }
 
+// The interrupt handlers of bios.cof call the user's C handlers with r31, the C stack
+// pointer, as it was in the code that was interrupted. The real BIOS gives them a stack of
+// their own, unless r31 is there already (vmlabs_bios2.dis, 8078c034: "SET R31 'STACK
+// POINTER' TO $807ABCD0"). Do the same, by way of a few packets behind the BIOS code. They
+// take the place of what the handlers do for sp, which never did anything: the comparison
+// before it is signed (bra ge), and so always finds sp on the BIOS's stack.
+static void PatchInterruptStacks()
+{
+  static constexpr uint32 level1Test = 0x807603BEU, level1Go = 0x807603CAU, level1End = 0x8076046CU, level2Test = 0x8076049EU, level2Go = 0x807604AAU;
+  static const uint8 test[12] = { 0x92,0x86,0xB8,0x00, 0x8C,0x03,0xFF,0xF0,0x95,0xC0,0xBE,0x24 }; // bra ge,<behind this>,nop; st_s #$807FFC80,sp
+  static constexpr uint32 COND_CS = 0x05U, COND_LS = 0x0DU, COND_T = 0x11U;
+
+  const auto at = [](const uint32 address) { return (uint8 *)nuonEnv.GetPointerToMemory(3, address); };
+  if(memcmp(at(level1Test), test, sizeof(test)) != 0 || memcmp(at(level2Test), test, sizeof(test)) != 0)
+    return; // some other bios.cof
+
+  uint32 pc = 0x80760560U; // the end of the code in bios.cof
+  const auto put = [&at](const uint32 address, const uint32 value) { at(address)[0] = (uint8)(value >> 8); at(address)[1] = (uint8)value; };
+  const auto emit = [&](const uint32 value) { put(pc, value); pc += 2; };
+  const auto emitImmediate = [&](const uint32 value, const uint32 instruction) { emit(0x8800U | (value >> 21)); emit((value >> 5) & 0xFFFFU); emit(instruction); }; // (the low 5 bits are 0)
+  const auto branch = [&](const uint32 from, const uint32 condition, const uint32 to) // bra condition,to,nop
+  {
+    const int32 offset = (int32)(to - from) >> 1;
+    put(from, 0x9000U | (condition << 5) | (offset & 0x1F));
+    put(from + 2, 0xB800U | (offset < 0 ? 0x100U : 0U) | ((offset >> 5) & 0xFF));
+  };
+
+  // Level 1. It does not save r31, but does save r23 and has no use for it.
+  branch(level1Test, COND_T, pc);
+  emit(0xDAFFU);                            // mv_s r31,r23
+  emitImmediate(ISR1_C_STACK_LOW, 0x201FU); // cmp #ISR1_C_STACK_LOW,r31
+  branch(pc, COND_CS, pc + 14); pc += 4;    // below it: move
+  emitImmediate(ISR1_C_STACK_TOP, 0x201FU); // cmp #ISR1_C_STACK_TOP,r31
+  branch(pc, COND_LS, pc + 10); pc += 4;    // there already
+  emitImmediate(ISR1_C_STACK_TOP, 0xDFE0U); // mv_s #ISR1_C_STACK_TOP,r31
+  branch(pc, COND_T, level1Go); pc += 4;
+
+  const uint32 end = pc;
+  memcpy(at(pc), at(level1End), 4); pc += 4; // st_s r22,sp
+  emit(0xDBF7U);                             // mv_s r23,r31
+  branch(pc, COND_T, level1End + 4); pc += 4;
+  branch(level1End, COND_T, end);
+
+  // Level 2. It saves r31, and nothing interrupts it.
+  branch(level2Test, COND_T, pc);
+  emitImmediate(ISR2_C_STACK_TOP, 0xDFE0U); // mv_s #ISR2_C_STACK_TOP,r31
+  branch(pc, COND_T, level2Go);
+}
+
 void InitBios(MPE &mpe)
 {
   bool loadStatus = nuonEnv.mpe[3].LoadCoffFile("bios.cof",false);
@@ -579,6 +628,8 @@ void InitBios(MPE &mpe)
     if(!loadStatus)
       ::MessageBox(NULL,"Missing File!","Could not load bios.cof",MB_OK);
   }
+
+  PatchInterruptStacks();
 
   //Reset MPEAlloc flags to reset values
   ResetMPEFlags(mpe);

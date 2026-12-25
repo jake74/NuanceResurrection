@@ -46,6 +46,16 @@ struct BiosInfo {
 
 #define ISR_EXIT_HOOK_ADDRESS (0x807FFC90U)
 
+// C stacks (r31) for code that interrupts the user's, in reserved BIOS memory below
+// the one that bios.s has for sp (bios_stack_low, 0x807FDC80). Not the user's r31:
+// below it may be live data (Merlin Racing's matrix functions keep r12-r27 there without
+// moving r31), and it need not even be a stack pointer just then. One for each level, as
+// a level 2 interrupt may come during a level 1 one, and either during a media callback
+#define ISR2_C_STACK_TOP (0x807FDC00U)
+#define ISR1_C_STACK_TOP (0x807FBC00U)
+#define ISR1_C_STACK_LOW (0x807F9D00U)
+#define MEDIA_CB_C_STACK_TOP (0x807F9C00U)
+
 #define COMMRECV_PACKET_AVAILABLE_ADDRESS (0x807FFCE8U)
 #define ENVIRONMENT_ADDRESS (0x807FFCF0U)
 #define SCRATCH_MEM_ADDRESS (0x807FFD00U)
