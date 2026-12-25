@@ -11,6 +11,7 @@
 #include "mpe.h"
 #include "NuonMemoryMap.h"
 #include "NuonEnvironment.h"
+#include "mpe_threads.h"
 
 extern NuonEnvironment nuonEnv;
 void UnimplementedBilinearDMAHandler(MPE& mpe, const uint32 flags, const uint32 baseaddr, const uint32 xinfo, const uint32 yinfo, const uint32 intaddr);
@@ -621,6 +622,8 @@ void DMALinear(MPE& mpe, const uint32 flags, const uint32 baseaddr, const uint32
   const bool bDup = (flags & (3U << 26)); //bDup = dup | direct
         uint32 length = (flags >> 16) & 0xFFU; //Only 1-127 is valid according to docs but field is 8 bits
   const bool bRead = flags & (1U << 13);
+  // Another MPE's memory or registers, or the flash memory: not while the others run.
+  const MpeExclusive exclusive(bRemote || (baseaddr >> 28) == 2 || baseaddr >= 0xF0000000, MpeDmaChanges(baseaddr, intaddr));
 
   void *baseMemory;
   if(baseaddr < 0xF0000000)
@@ -977,6 +980,7 @@ void DMALinear(MPE &mpe)
 
 void DMABiLinear(MPE &mpe, const uint32 flags, const uint32 baseaddr, const uint32 xinfo, const uint32 yinfo, const uint32 intaddr)
 {
+  const MpeExclusive exclusive((flags & (1U << 28)) || (baseaddr >> 28) == 2, MpeDmaChanges(baseaddr, intaddr));
   // T3K special cases to optimize perf for these tiny batches (usually overall just ~16-64 values to write)
   // Note that these could be removed again, as also handled with the 'standard' pipeline, its just a much simpler codepath/early-out
   // Note that these obviously also work for all other apps that trigger these

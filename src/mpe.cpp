@@ -22,6 +22,8 @@
 #include "mpe.h"
 #include "NativeCodeCache.h"
 #include "NuonEnvironment.h"
+#include "mpe_threads.h"
+#include <mutex>
 #include "NuonMemoryMap.h"
 #include "OverlayManager.h"
 #include "PresentationEngine.h"
@@ -1854,11 +1856,16 @@ void MPE::UpdateInvalidateRegion(const uint32 start, const uint32 length)
 #define A64_PERF_FLUSH_REGION(first, last) do { const uint32 a64FlushFirst = (first), a64FlushLast = (last); if(a64FlushLast >= a64FlushFirst) { a64PerfFlushCalls[mpeIndex & 3]++; a64PerfFlushAddresses[mpeIndex & 3] += (unsigned long long)a64FlushLast - a64FlushFirst + 1; } } while(0)
 #endif
 
+// With a thread for each MPE these would be written by all four for every
+// block, and the cache line passed round: they are for a single thread only.
+#define A64_NOTE_BLOCK if(!mpeThreads) { a64DebugBlockPc = pcexec; a64DebugBlockMpe = mpeIndex; a64DebugBlockRunning = 1; a64PerfNativeBlocks[mpeIndex & 3]++; }
+static std::mutex compileLock; // the compiler has state of its own that the MPEs share
+
 bool MPE::FetchDecodeExecute()
 {
   cycleCounter = 0;
 #ifdef USE_A64_JIT
-  a64DebugBlockMpe = mpeIndex; // whose turn it is, for the time split in the NUANCE_PERF report
+  if(!mpeThreads) a64DebugBlockMpe = mpeIndex; // whose turn it is, for the time split in the NUANCE_PERF report
   // and that this turn's own work is the dispatcher's, until a block, the
   // interpreter or a handler says otherwise. Only for the sampler: a store to a
   // volatile on every turn is a cost worth not paying when nothing reads it.
@@ -2103,7 +2110,11 @@ bool MPE::FetchDecodeExecute()
 #ifdef USE_A64_JIT
           if(A64_COUNTING) a64DebugBlockRunning = A64STATE_COMPILE;
 #endif
-          nativeCodeCacheEntryPoint = superBlock.CompileBlock(pcexecLookupValue, nativeCodeCache, bError);
+          {
+            std::unique_lock<std::mutex> lock(compileLock, std::defer_lock);
+            if(mpeThreads) lock.lock();
+            nativeCodeCacheEntryPoint = superBlock.CompileBlock(pcexecLookupValue, nativeCodeCache, bError);
+          }
 #ifdef USE_A64_JIT
           if(A64_COUNTING) a64DebugBlockRunning = A64STATE_DISPATCH;
 #endif
@@ -2250,17 +2261,14 @@ bool MPE::FetchDecodeExecute()
         {
 #ifdef USE_A64_JIT
           // Where the emulation is, for the NUANCE_A64_WATCHDOG report (libretro.cpp).
-          a64DebugBlockPc = pcexec;
-          a64DebugBlockMpe = mpeIndex;
-          a64DebugBlockRunning = 1;
-          a64PerfNativeBlocks[mpeIndex & 3]++;
+          A64_NOTE_BLOCK
           a64EndReason = A64END_BUDGET; // unless the chain loop below says otherwise
 #endif
           nativeCodeCacheEntryPoint();
 #ifdef USE_A64_JIT
           // The chain loop below is a sampler state of its own (the call of each
           // block and the block are state 1); back to 0 when it is over.
-          a64DebugBlockRunning = A64STATE_CHAIN;
+          if(!mpeThreads) a64DebugBlockRunning = A64STATE_CHAIN;
 
           // Chaining: when the block that follows is already compiled, run it
           // from here instead of going back out through the scheduler and in
@@ -2341,11 +2349,9 @@ bool MPE::FetchDecodeExecute()
               pcexec = nextPc;
               cycleCounter += pNext->numPackets;
               packetsRun += pNext->numPackets;
-              a64DebugBlockPc = pcexec;
-              a64DebugBlockRunning = 1;
-              a64PerfNativeBlocks[mpeIndex & 3]++;
+              A64_NOTE_BLOCK
               pNext->entryPoint();
-              a64DebugBlockRunning = A64STATE_CHAIN;
+              if(!mpeThreads) a64DebugBlockRunning = A64STATE_CHAIN;
             }
           }
           else
@@ -2363,8 +2369,8 @@ bool MPE::FetchDecodeExecute()
       {
         cycleCounter++;
 #ifdef USE_A64_JIT
-        a64PerfInterpreted[mpeIndex & 3]++;
-        if(pInstructionCacheEntry->packetInfo & PACKETINFO_NEVERCOMPILE)
+        if(mpeThreads) ;
+        else if(a64PerfInterpreted[mpeIndex & 3]++, pInstructionCacheEntry->packetInfo & PACKETINFO_NEVERCOMPILE)
           a64PerfNeverCompile[mpeIndex & 3]++;
         else
           a64PerfWhy[mpeIndex & 3][only_find_icache_entry ? 0 : a64FreshDecode ? 1 : (pInstructionCacheEntry->packetInfo & PACKETINFO_COMPILED) ? 2 : 3]++;
@@ -2392,15 +2398,19 @@ bool MPE::FetchDecodeExecute()
         pcroute = pInstructionCacheEntry->pcroute;
         pcexec = pcroute;
 #ifdef USE_A64_JIT
-        a64DebugBlockRunning = 2; // interpreting, for the time split in the NUANCE_PERF report
+        if(!mpeThreads) a64DebugBlockRunning = 2; // interpreting, for the time split in the NUANCE_PERF report
 #endif
         ExecuteNuances(*pInstructionCacheEntry);
 #ifdef USE_A64_JIT
-        a64DebugBlockRunning = 0;
+        if(!mpeThreads) a64DebugBlockRunning = 0;
 #endif
       }
       else if(/*pcexec >= ROM_BIOS_BASE &&*/ pcexec < ROM_PE_BASE)
       {
+        // The cache calls do nothing here, but a game makes them each time it
+        // looks at memory another MPE writes: no reason to stop the others.
+        const bool bCacheCall = mpeThreads && BiosJumpTable[(pcexec >> 1) & 0xFF] == UnimplementedCacheHandler;
+        const MpeExclusive exclusive(!bCacheCall); // the call and the flag it leaves
         cycleCounter++;
         //Execute BIOS function: force to one of 256 entries
 #ifdef USE_A64_JIT
@@ -2412,15 +2422,17 @@ bool MPE::FetchDecodeExecute()
         if(A64_COUNTING) a64DebugBlockRunning = A64STATE_DISPATCH;
 #endif
 
-        if(!bCallingMediaCallback)
+        if(bCacheCall || !bCallingMediaCallback)
         {
           //Perform an implicit RTS, nop
           pcexec = rz;
         }
+        if(!bCacheCall) bCallingMediaCallback = false;
       }
       else
       {
         //Execute PE function
+        const MpeExclusive exclusive; // the call and the flag it leaves
         cycleCounter++;
 #ifdef USE_A64_JIT
         a64EndReason = A64END_PE;
@@ -2435,9 +2447,10 @@ bool MPE::FetchDecodeExecute()
           //Perform an implicit RTS, nop
           pcexec = rz;
         }
+        bCallingMediaCallback = false;
       }
         
-      bCallingMediaCallback = false;
+      if(!mpeThreads) bCallingMediaCallback = false;
     }
 
     if(!skip_to_halt_block && ecuSkipCounter != 0)

@@ -8,6 +8,7 @@
 #include "Bios.h"
 #include "byteswap.h"
 #include "mpe.h"
+#include "mpe_threads.h"
 #include "NuonEnvironment.h"
 #include "NuonMemoryMap.h"
 #include "ShaderProgram.h"
@@ -1504,8 +1505,10 @@ void VidSync(MPE& mpe) // should wait (as seen by the app) for mpe.regs[0] field
     perfVidSyncFields += mpe.regs[0];
   uint32 fieldCounter = SwapBytes(*((uint32*)&nuonEnv.systemBusDRAM[VIDEO_FIELD_COUNTER_ADDRESS & SYSTEM_BUS_VALID_MEMORY_MASK]));
 
+  bool bLate = !nuonEnv.maxGameFps; // for the MPEs' threads: does the game need all the speed there is?
   if ((int)mpe.regs[0] > 0)
   {
+    bLate = false;
     fieldCounter += (int)mpe.regs[0];             // fast forward the passed vsyncs to be able to finish up this call here
     nuonEnv.MPE3wait_fieldCounter = fieldCounter; // but actually stall MPE3 emu in the main cycle loop
   }
@@ -1529,6 +1532,7 @@ void VidSync(MPE& mpe) // should wait (as seen by the app) for mpe.regs[0] field
     {
       scheduleFps = nuonEnv.maxGameFps;
       frameDue = (double)fieldCounter; // first frame, or one that took too long: nothing to wait for
+      bLate = true;
     }
     else
     {
@@ -1540,9 +1544,13 @@ void VidSync(MPE& mpe) // should wait (as seen by the app) for mpe.regs[0] field
         nuonEnv.MPE3wait_fieldCounter = fieldCounter;
       }
       else if(fieldCounter > dueField)
+      {
         frameDue = (double)fieldCounter; // late: no credit carried
+        bLate = true;
+      }
     }
   }
+  if(mpeThreads && mpe.mpeIndex == 3 && (int)mpe.regs[0] != -2) MpeNoteFrame(bLate);
 
   mpe.regs[0] = fieldCounter;
 }

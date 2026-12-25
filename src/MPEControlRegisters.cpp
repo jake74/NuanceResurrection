@@ -5,6 +5,7 @@
 #include "mpe.h"
 #include "NuonMemoryMap.h"
 #include "NuonEnvironment.h"
+#include "mpe_threads.h"
 
 extern NuonEnvironment nuonEnv;
 #ifdef LOG_COMM
@@ -506,7 +507,9 @@ void MPE::WriteControlRegister(const uint32 address, const uint32 data)
           //return;
         //}
 
+        MpeMemoryBarrier();
         DMALinear(*this,dmaflags,baseaddr,intaddr);
+        MpeMemoryBarrier();
       }
       return;
     case 0x60:
@@ -592,7 +595,9 @@ do_mdmacmd: // for batch commands
             default:
               return;
           }
+          MpeMemoryBarrier();
           DMALinear(*this,dmaflags,baseaddr,intaddr);
+          MpeMemoryBarrier();
           if(dmaflags & (1U << 30)) // batch? -> repeat //!! was data before, but this should lead to potentially endless loops?
           {
             mdmacptr += 16;
@@ -638,7 +643,9 @@ do_mdmacmd: // for batch commands
           const uint32 xptr = intaddr;
           uint32 yptr = SwapBytes(dmacmd[3]);
           intaddr = SwapBytes(dmacmd[4]);
+          MpeMemoryBarrier();
           DMABiLinear(*this,dmaflags,baseaddr,xptr,yptr,intaddr);
+          MpeMemoryBarrier();
           if(dmaflags & (1U << 30)) // batch? -> repeat
           {
             mdmacptr += 16;
@@ -702,7 +709,7 @@ do_mdmacmd: // for batch commands
         //commxmit3: also triggers comm bus xmit request
         commctl &= ~(COMM_XMIT_FAILED_BIT);
         commctl |= COMM_XMIT_BUFFER_FULL_BIT;
-        nuonEnv.pendingCommRequests++;
+        __atomic_fetch_add(&nuonEnv.pendingCommRequests, 1, __ATOMIC_SEQ_CST);
       }
       //commxmit: scalar write
       commxmit[(address & 0x0FU)>>2] = data;
@@ -717,7 +724,10 @@ do_mdmacmd: // for batch commands
       {
         case 0x00:
           //configa: treat as syscall
-          ExecuteSyscall(*this, data);
+          {
+            MpeExclusive exclusive;
+            ExecuteSyscall(*this, data);
+          }
           return;
         case 0x04:
           //configb: read only

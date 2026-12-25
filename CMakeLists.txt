@@ -156,6 +156,7 @@ endif()
 set(NUANCE_SOURCES
     src/archive.cpp
     src/audio.cpp
+    src/mpe_threads.cpp
     src/discimage.cpp
     src/bdma_type12.cpp
     src/bdma_type5.cpp

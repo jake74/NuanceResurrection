@@ -11,6 +11,7 @@
 #include "mpe.h"
 #include "media.h"
 #include "mpe_alloc.h"
+#include "mpe_threads.h"
 #include "NuonEnvironment.h"
 #include "NuonMemoryMap.h"
 #include "iso9660.h"
@@ -90,7 +91,7 @@ static std::deque<PendingMediaCB> s_cbFifo[4]; // queue per MPE
 // once per TickMediaCallbacks for the MPE in question and is the
 // reference clock both MediaRead/MediaWrite (when scheduling) and
 // the tick (when checking due times) read
-static uint64 s_tickCounter[4] = {0, 0, 0, 0};
+static struct { alignas(128) uint64 n; operator uint64&() { return n; } uint64 &operator=(const uint64 v) { return n = v; } } s_tickCounter[4]; // apart, as each may be counted by a thread of its own
 
 // User context is saved while an async-fired callback is in flight (so the shim
 // can resume the interrupted code exactly where it left off). There is
@@ -148,6 +149,9 @@ static void InvokeMediaCallback(MPE &mpe, const uint32 callback, const uint32 cb
 }
 
 #ifdef MEDIA_ASYNC_CALLBACKS
+// An MPE that slept through turns (mpe_threads.cpp) has not stopped the disc.
+void MediaSkipTicks(const uint32 mpeIndex, const uint64 ticks) { s_tickCounter[mpeIndex].n += ticks; }
+
 // Called by MPE::FetchDecodeExecute once per emulator step. If the head of
 // this MPE's FIFO is due, copy the pending block data into NUON RAM and
 // (if the entry had a user callback assigned) interrupt user code to run it.
@@ -155,7 +159,7 @@ static void InvokeMediaCallback(MPE &mpe, const uint32 callback, const uint32 cb
 // fires per tick (the rest stays queued until that callback's shim returns)
 void TickMediaCallbacks(MPE &mpe)
 {  
-  const uint64 nowTick = ++s_tickCounter[mpe.mpeIndex]; // Advance the per-MPE tick counter
+  const uint64 nowTick = ++s_tickCounter[mpe.mpeIndex].n; // Advance the per-MPE tick counter
 
   if(s_asyncCbActive || s_cbReturnPending) return; // Re-entry guard: if either kind of callback is mid-flight we mustn't destroy the saved context.
 
@@ -166,6 +170,9 @@ void TickMediaCallbacks(MPE &mpe)
   if(mpe.ecuSkipCounter != 0) return;
 
   std::deque<PendingMediaCB>& q = s_cbFifo[mpe.mpeIndex];
+  if(q.empty()) return; // only a BIOS call adds to it, and then this MPE stands still
+  if(nowTick < q.front().fireAtCycle) return; // not due: no reason to stop the others
+  const MpeExclusive exclusive;
 
   while(!q.empty())
   {
@@ -207,6 +214,7 @@ void TickMediaCallbacks(MPE &mpe)
 #else // !MEDIA_ASYNC_CALLBACKS
 
 void TickMediaCallbacks(MPE& /*mpe*/) {} // provide, so mpe.cpp links
+void MediaSkipTicks(const uint32, const uint64) {}
 
 #endif // MEDIA_ASYNC_CALLBACKS
 

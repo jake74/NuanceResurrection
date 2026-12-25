@@ -44,6 +44,7 @@
 #include "Bios.h"
 #include "archive.h"
 #include "media.h"
+#include "mpe_threads.h"
 #include "NativeCodeCache.h"
 
 extern unsigned perfVidSyncCalls, perfVidChangeBaseCalls, perfVidSyncFields; // video.cpp
@@ -64,6 +65,7 @@ static std::atomic<bool> emuMainWants{false};  // the main thread wants the emul
 static std::atomic<bool> emuParked{true};      // the emulation thread is not inside RunEmulation
 static std::atomic<uint64_t> emuLastRunCallUs{0};
 static void StartEmuThread();
+int64_t mpePacketsPerSecond = 54000000; // the MPEs' speed limit, 0 for none; set when a game is loaded
 static void StopEmuThread();
 static bool HoldEmuThread();    // true if there is a thread and it is now held
 static void ReleaseEmuThread();
@@ -719,6 +721,8 @@ void retro_set_environment(retro_environment_t cb)
         { "nuance_spinner_sensitivity", "Analog stick sensitivity; 100%|10%|20%|30%|40%|50%|60%|70%|80%|90%|110%|120%|130%|140%|150%|175%|200%|250%|300%|400%" },
         { "nuance_spinner_inertia", "Analog stick weight (inertia); 100%|0%|10%|20%|30%|40%|50%|60%|70%|80%|90%|110%|120%|130%|140%|150%|160%|170%|180%|190%|200%" },
         { "nuance_spinner_invert", "Analog stick direction; normal|reversed" },
+        { "nuance_mpe_threads", "A thread for each processor (experimental, from the next game start); disabled|enabled" },
+        { "nuance_mpe_speed", "Speed of the processors (from the next game start); 100%|150%|200%" },
         { nullptr, nullptr }
     };
     cb(RETRO_ENVIRONMENT_SET_VARIABLES, (void*)variables);
@@ -988,6 +992,20 @@ bool retro_load_game(const struct retro_game_info *game)
         // Started by the first retro_run, not here: a host that only loads a
         // game (the differential test's) never needs it.
         emuThreadWanted = bWantThread;
+        // Read here only: a game keeps the way of running it was started with.
+        struct retro_variable var = { "nuance_mpe_threads", nullptr };
+        bool bWantMpeThreads = environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value && !strcmp(var.value, "enabled");
+        if (const char* const choice = getenv("NUANCE_MPE_THREADS"))
+            bWantMpeThreads = (atoi(choice) != 0);
+        mpeThreads = bWantThread && bWantMpeThreads;
+        mpePacketsPerSecond = 54000000;
+        var = { "nuance_mpe_speed", nullptr };
+        if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value && atoi(var.value) >= 100)
+            mpePacketsPerSecond = 540000 * (int64_t)atoi(var.value);
+        if (const char* const hz = getenv("NUANCE_MPE_HZ"))
+            mpePacketsPerSecond = atoll(hz);
+        log_printf("libretro: each MPE at up to %lld packets/s (0: no limit)\n", (long long)mpePacketsPerSecond);
+        log_printf("libretro: %s\n", mpeThreads ? "a thread for each MPE" : "one thread for all MPEs");
     }
 
     log_printf("libretro: game loaded successfully\n");
@@ -1032,7 +1050,15 @@ static void RunEmulation(const bool bThreaded)
         last_time0 = last_time1 = last_time2 = last_time3 = mpeCreditTime = useconds_since_start();
         mpeCredit[0] = mpeCredit[1] = mpeCredit[2] = mpeCredit[3] = 1;
         lastCheck = 0;
+        if (mpeThreads) MpeThreadsNewGame();
     }
+    // Experiment: the MPEs on threads of their own (mpe_threads.h). This one
+    // then only keeps the time: it goes round the loop below as if idle.
+    const bool bMpeThreads = mpeThreads && bThreaded;
+    static uint64 mpeAllowed;
+    static uint64 mpeReported[4];
+    if (bMpeThreads) MpeThreadsRun();
+    struct PauseAtEnd { const bool b; ~PauseAtEnd() { if (b) MpeThreadsPause(); } } pauseAtEnd{bMpeThreads};
     const uint64 frame_budget_start = useconds_since_start();
     // During BIOS init (before video is configured), allow longer execution time
     // Use 100ms budget for first 100 frames to allow BIOS init to complete
@@ -1046,7 +1072,7 @@ static void RunEmulation(const bool bThreaded)
     // sits out its turns while it has none, which also leaves the host's time
     // to the MPEs that are behind. NUANCE_MPE_HZ=<packets per second>
     // changes the rate; 0 removes the limit.
-    static const int64_t mpeHz = getenv("NUANCE_MPE_HZ") ? atoll(getenv("NUANCE_MPE_HZ")) : 54000000;
+    const int64_t mpeHz = mpePacketsPerSecond;
 #ifdef USE_A64_JIT
     // NUANCE_PERF: round counters and the round-level sampler state (the flag is set from retro_run before this runs).
     const bool bPerfOn = A64_COUNTING;
@@ -1067,7 +1093,7 @@ static void RunEmulation(const bool bThreaded)
         // the critical path. See docs/arm64-jit-plan.md.)
         const bool bOthersRun = !mpeHz || (mpeCredit[0] > 0 && mpeCredit[1] > 0 && mpeCredit[2] > 0);
         uint32 packetsThisRound = 0;
-        for (int i = 3; i >= 0; --i)
+        for (int i = 3; i >= 0 && !bMpeThreads; --i)
             if ((i == 3) ? (bOthersRun && nuonEnv.MPE3wait_fieldCounter == 0) : (!mpeHz || mpeCredit[i] > 0)) {
                 nuonEnv.mpe[i].FetchDecodeExecute();
                 const uint32 ran = nuonEnv.mpe[i].cycleCounter;
@@ -1081,7 +1107,7 @@ static void RunEmulation(const bool bThreaded)
         // clock, instead of going round as fast as the host can. (Halted MPEs
         // keep their allowance, so "all out of allowance" was not test enough:
         // a quarter of the thread's time went on empty rounds.)
-        const bool bIdleRound = mpeHz && packetsThisRound == 0;
+        const bool bIdleRound = (mpeHz || bMpeThreads) && packetsThisRound == 0;
 #ifdef USE_A64_JIT
         if (bPerfOn) {
             a64PerfRounds++;
@@ -1091,7 +1117,7 @@ static void RunEmulation(const bool bThreaded)
         }
 #endif
 
-        if (nuonEnv.pendingCommRequests)
+        if (!bMpeThreads && nuonEnv.pendingCommRequests)
             DoCommBusController();
 
         if ((cycles % 5000) == 0 || bIdleRound)
@@ -1118,7 +1144,20 @@ static void RunEmulation(const bool bThreaded)
                 for (int i = 0; i < 4; i++)
                     mpeCredit[i] = (mpeCredit[i] + earned > most) ? most : mpeCredit[i] + earned;
                 mpeCreditTime = new_time;
-            }
+                if (bMpeThreads) {
+                    static unsigned epoch = ~0u;
+                    if (epoch != clockEpoch) { epoch = clockEpoch; mpeAllowed = 0; memset(mpeReported, 0, sizeof(mpeReported)); }
+                    mpeAllowed += (uint64)(earned > most ? most : earned);
+                    MpeThreadsAllow(mpeAllowed);
+                }
+            } else if (bMpeThreads)
+                MpeThreadsAllow(~0ull);
+            if (bMpeThreads)
+                for (int i = 0; i < 4; i++) {
+                    const uint64 now = MpeThreadsPackets(i);
+                    perf_packets[i] += now - (now < mpeReported[i] ? now : mpeReported[i]);
+                    mpeReported[i] = now;
+                }
             // On its own thread the emulation has no frame to return for; it only
             // stops when the frontend has stopped asking for frames (paused, or
             // in its menu), so that a paused game does not run on.
@@ -1145,6 +1184,7 @@ static void RunEmulation(const bool bThreaded)
                 // Video field counter update: use timer_rate[2] if set, otherwise default ~60Hz (16667us)
                 const uint64 vidRate = (nuonEnv.timer_rate[2] > 0) ? (uint64)nuonEnv.timer_rate[2] : 16667;
                 if (new_time >= last_time2 + vidRate) {
+                    const MpeExclusive exclusive;
                     IncrementVideoFieldCounter();
                     nuonEnv.TriggerVideoInterrupt();
                     nuonEnv.trigger_render_video = true;
@@ -1169,6 +1209,7 @@ static void RunEmulation(const bool bThreaded)
                     (new_time >= last_time3 + audioIntervalUs) &&
                     ((nuonEnv.nuonAudioChannelMode & (ENABLE_WRAP_INT | ENABLE_HALF_INT)) != (nuonEnv.oldNuonAudioChannelMode & (ENABLE_WRAP_INT | ENABLE_HALF_INT))) &&
                     ((((nuonEnv.mpe[0].intsrc & nuonEnv.mpe[0].inten1) | (nuonEnv.mpe[1].intsrc & nuonEnv.mpe[1].inten1) | (nuonEnv.mpe[2].intsrc & nuonEnv.mpe[2].inten1) | (nuonEnv.mpe[3].intsrc & nuonEnv.mpe[3].inten1)) & INT_AUDIO) == 0)) {
+                    const MpeExclusive exclusive;
                     if (nuonEnv.TryPushAudioPeriod()) {
                         // Keep to the schedule, not to when this check happened to run:
                         // the check is only made every few thousand emulation steps and
@@ -1185,7 +1226,10 @@ static void RunEmulation(const bool bThreaded)
             } else last_time3 = new_time;
         }
 
-        nuonEnv.TriggerScheduledInterrupts();
+        if (!bMpeThreads || nuonEnv.schedule_intsrc) {
+            const MpeExclusive exclusive(bMpeThreads);
+            nuonEnv.TriggerScheduledInterrupts();
+        }
     }
 }
 
@@ -1276,6 +1320,7 @@ static void EmuThreadMain()
 #if defined(__APPLE__)
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0); // keep it on a performance core
 #endif
+    if (mpeThreads) MpeThreadPriority();
     while (!emuThreadStop.load()) {
         const bool paused = (useconds_since_start() - emuLastRunCallUs.load()) > 300000;
         if (emuMainWants.load() || paused || !bRun) {
@@ -1308,7 +1353,7 @@ static void StopEmuThread()
 {
     if (!emuThreaded)
         return;
-    emuThreadStop.store(true);
+    emuThreadStop.store(true); // it leaves the MPEs' threads standing
     emuThread.join();
     emuThreaded = false;
 }
@@ -1471,7 +1516,7 @@ void retro_run(void)
     // fast the CPU emulation is, whatever the game happens to be drawing.
     static const bool perf_enabled = getenv("NUANCE_PERF") != nullptr;
 #ifdef USE_A64_JIT
-    a64PerfSampleInterpreted = perf_enabled;
+    a64PerfSampleInterpreted = perf_enabled && !mpeThreads;
 #endif
     static uint64 perf_last_time = useconds_since_start();
     static unsigned perf_frames = 0;
@@ -1487,6 +1532,7 @@ void retro_run(void)
             (perf_packets[0] + perf_packets[1] + perf_packets[2] + perf_packets[3]) / secs,
             perfVidSyncCalls / secs, perfVidSyncCalls ? (double)perfVidSyncFields / perfVidSyncCalls : 0.0, perfVidChangeBaseCalls / secs);
         perfVidSyncCalls = perfVidChangeBaseCalls = perfVidSyncFields = 0;
+        if (mpeThreads) { char t[600]; MpeThreadsReport(t, sizeof(t)); log_printf("libretro: perf: %s\n", t); }
         // Audio handed to the frontend against what continuous playback
         // needs. Less than the nominal rate means the game did not refill its
         // buffer in time and there are gaps in the sound.
