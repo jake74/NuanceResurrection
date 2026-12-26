@@ -697,6 +697,10 @@ static void ApplyCoreOptions()
         const int fps = atoi(var.value); // "unlimited" reads as 0
         nuonEnv.maxGameFps = (fps > 0 && fps < 60) ? (uint32)fps : 0;
     }
+    // Slowed processors set the pace themselves, and a limit would cut off
+    // the quick scenes that a real NUON does draw above 20 frames a second.
+    if (mpePacketsPerSecond > 0 && mpePacketsPerSecond < 54000000)
+        nuonEnv.maxGameFps = 0;
 }
 
 // --- Libretro API ---
@@ -722,7 +726,7 @@ void retro_set_environment(retro_environment_t cb)
         { "nuance_spinner_inertia", "Analog stick weight (inertia); 100%|0%|10%|20%|30%|40%|50%|60%|70%|80%|90%|110%|120%|130%|140%|150%|160%|170%|180%|190%|200%" },
         { "nuance_spinner_invert", "Analog stick direction; normal|reversed" },
         { "nuance_mpe_threads", "A thread for each processor (experimental, from the next game start); disabled|enabled" },
-        { "nuance_mpe_speed", "Speed of the processors (from the next game start); 100%|150%|200%" },
+        { "nuance_mpe_speed", "Speed of the processors (from the next game start; below 100% there is no frame rate limit); 100%|50%|55%|60%|150%|200%" },
         { nullptr, nullptr }
     };
     cb(RETRO_ENVIRONMENT_SET_VARIABLES, (void*)variables);
@@ -1000,10 +1004,11 @@ bool retro_load_game(const struct retro_game_info *game)
         mpeThreads = bWantThread && bWantMpeThreads;
         mpePacketsPerSecond = 54000000;
         var = { "nuance_mpe_speed", nullptr };
-        if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value && atoi(var.value) >= 100)
+        if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value && atoi(var.value) >= 25)
             mpePacketsPerSecond = 540000 * (int64_t)atoi(var.value);
         if (const char* const hz = getenv("NUANCE_MPE_HZ"))
             mpePacketsPerSecond = atoll(hz);
+        ApplyCoreOptions(); // again: whether there is a frame rate limit depends on the speed
         log_printf("libretro: each MPE at up to %lld packets/s (0: no limit)\n", (long long)mpePacketsPerSecond);
         log_printf("libretro: %s\n", mpeThreads ? "a thread for each MPE" : "one thread for all MPEs");
     }

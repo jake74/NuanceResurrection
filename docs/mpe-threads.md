@@ -1,8 +1,8 @@
 # A thread for each processor: experiment
 
 Core option `nuance_mpe_threads` (or `NUANCE_MPE_THREADS=1`), off by default,
-read when a game is loaded. Run on the Mac and a Xiaomi Pad Mini, with Tempest
-3000 only.
+read when a game is loaded. Run on the Mac, a Xiaomi Pad Mini and a Poco phone,
+mostly with Tempest 3000.
 
 The core runs the four MPEs in turn on one thread. `speed-plan.md` put
 threads aside as weeks of work and a large risk. The WebAssembly test on an
@@ -137,9 +137,43 @@ screens, with or without threads. It asks for the field counter many times a
 frame while it waits, and the limit in `VidSync` holds each call as if it were
 a frame.
 
+## A mid-range phone (Poco, Snapdragon SM6435, 2026-12-25)
+
+One thread cannot run the processors at the NUON's speed there; the threads
+can. No display, 210 s of scripted play, frames a second by 5 s windows:
+
+| | Cap | Mean | Range |
+|---|---|---|---|
+| One thread, 100% | 30 | 16.0 | 9 to 24 |
+| Threads, 100% | 30 | 25.5 | 19 to 30 |
+| Threads, 150% | 30 | 29.5 | 24 to 30 |
+| Threads, 50% | none | 16.1 | 8 to 28 |
+| One thread, 50% | none | 15.5 | 8 to 25 |
+| Threads, 60% | none | 18.4 | 10 to 30 |
+
+The phone stayed at 30 C or below, on the charger. Played by hand in the app
+with threads at 150% and a limit of 20: good.
+
+## Slower than the console's clock (`nuance_mpe_speed` below 100%)
+
+Two videos of real consoles show Tempest 3000 at 13 to 21 frames/s in play,
+where the emulator at 100% with no limit does about 40 on the Mac: some of the
+console's waiting is not modelled. Speeds of 50 to 60% come near that pace,
+slowdowns included. Below 100% the frame rate limit is not used, because the
+processors set the pace and a limit would cut the quick scenes the console
+does draw (about 28 in the white tunnel).
+
+50% is closest on average, but its busy scenes go lower (8 to 11) than a
+console's (12.5); 60% holds 11 to 12 there. The Android app's "Console pace"
+is 60%. For Tempest 3000 only: Merlin Racing becomes far too slow. Not yet
+judged by hand; from memory of a console, threads at 100% with a limit of 24
+felt closest. To be settled against a real NUON.
+
 ## Not done or not known
 
-- Only Tempest 3000 was run. Other games may depend on the order of turns.
+- Tempest 3000 has had nearly all the testing. Merlin Racing, Ballistic, Iron
+  Soldier 3 and Space Invaders XL have had short runs only. Other games may
+  depend on the order of turns.
 - Order between threads differs from run to run, so a rare hang may not have
   shown. MPE3's sensitivity is the place to look.
 - `NUANCE_PERF`'s time split and block counts are off with threads on.
