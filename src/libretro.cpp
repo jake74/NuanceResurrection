@@ -1385,6 +1385,19 @@ static void ReleaseEmuThread()
     emuMainWants.store(false);
 }
 
+// For a frontend that is about to be suspended by its system: stops the
+// emulation now rather than 300 ms after the last retro_run, and returns once
+// it stands still and no disc read is under way. The next retro_run goes on.
+extern "C" void nuance_pause_now(void)
+{
+    if (!emuThreaded)
+        return;
+    emuLastRunCallUs.store(0);
+    while (!emuParked.load())
+        usleep(100);
+    MediaFinishReadAhead();
+}
+
 // Holds the emulation thread at a step boundary for as long as it lives (or
 // until Release). Does nothing when there is no such thread.
 struct EmuPause

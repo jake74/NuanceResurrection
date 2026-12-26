@@ -18,11 +18,11 @@ function report(kind, text)
 }
 
 // Offsets in the Shared structure of host.cpp.
-var BUTTONS = 0, STATE = 1, AUDIO_WRITE = 2, AUDIO_READ = 3, RETRO_FRAMES = 4, GAME_FRAMES = 5, AUDIO_LOST = 6, RING_FRAMES = 7, RING = 32;
+var BUTTONS = 0, STATE = 1, AUDIO_WRITE = 2, AUDIO_READ = 3, RETRO_FRAMES = 4, GAME_FRAMES = 5, AUDIO_LOST = 6, RING_FRAMES = 7, PAUSE = 8, PAUSED = 9, RING = 64;
 var shared = 0; // address, once the core is up
 
 // Fresh views each time: the memory may have grown since the last look.
-function words() { return new Int32Array(Module.wasmMemory.buffer, shared, 8); }
+function words() { return new Int32Array(Module.wasmMemory.buffer, shared, 16); }
 
 // --- Sound ---
 
@@ -59,11 +59,41 @@ function startAudio()
     audioPlayed += got; audioSilence += n - got;
   };
   node.connect(gain); gain.connect(audio.destination);
-  var resume = function() { if(audio.state !== 'running') audio.resume(); };
+  var resume = function() { if(audio.state !== 'running' && !(shared && words()[PAUSE])) audio.resume(); };
   resume();
   window.addEventListener('keydown', resume);
   window.addEventListener('pointerdown', resume);
 }
+
+// --- Pause: called by the app before iOS suspends it, and by the overlay ---
+
+// Reports "paused" to the app once the core stands still and the sound is
+// off: only then may the app let itself be suspended.
+function nuancePause(why)
+{
+  if(!shared || bDone || words()[STATE] !== 1) { report('paused', 'no game'); return; }
+  Atomics.store(words(), BUTTONS, 0);
+  Atomics.store(words(), PAUSE, 1);
+  document.getElementById('paused').style.display = 'flex';
+  var from = performance.now(), sound = audio ? audio.suspend().catch(function() {}) : Promise.resolve();
+  (function look() {
+    if(Atomics.load(words(), PAUSED) !== 1) { setTimeout(look, 5); return; }
+    Promise.race([sound, new Promise(function(r) { setTimeout(r, 500); })]).then(function() {
+      report('paused', why + ', after ' + (performance.now() - from).toFixed(0) + ' ms, sound ' + (audio && audio.state));
+    });
+  })();
+}
+
+function nuanceResume(why)
+{
+  if(!shared || !Atomics.load(words(), PAUSE)) return;
+  document.getElementById('paused').style.display = 'none';
+  if(audio) audio.resume().then(function() { report('log', 'page: sound ' + audio.state); }, function(e) { report('log', 'page: sound did not come back: ' + e); });
+  bPrimed = false; last = null;
+  Atomics.store(words(), PAUSE, 0);
+  report('log', 'page: going on (' + why + ')');
+}
+document.getElementById('paused').addEventListener('click', function() { nuanceResume('tapped'); });
 
 // --- Keys: the libretro joypad button each one holds ---
 
@@ -96,6 +126,7 @@ function touchButtons()
   }
   function touched(event)
   {
+    if(shared && words()[PAUSE]) return; // the overlay's tap
     event.preventDefault();
     fingers = {};
     for(var i = 0; i < event.touches.length; i++)
@@ -155,7 +186,7 @@ var last = null, started = 0, bDone = false;
 
 function second()
 {
-  if(!shared || bDone) return;
+  if(!shared || bDone || words()[PAUSE]) return;
   var w = words(), now = performance.now();
   var sample = { t: now, retro: w[RETRO_FRAMES] >>> 0, game: w[GAME_FRAMES] >>> 0, written: w[AUDIO_WRITE] >>> 0, lost: w[AUDIO_LOST] >>> 0, played: audioPlayed, silence: audioSilence };
   if(last)
@@ -168,7 +199,7 @@ function second()
     statusLine.textContent = line;
     report('stat', line);
   }
-  else started = now;
+  else if(!started) started = now;
   last = sample;
   var state = w[STATE];
   if(state === 2 || state === -1)
@@ -196,7 +227,8 @@ fetch('config.json').then(function(r) { return r.ok ? r.json() : {}; }).catch(fu
   if(query.has('seconds')) config.seconds = Number(query.get('seconds'));
   if(query.has('volume')) config.volume = Number(query.get('volume'));
   report('log', 'page: shared memory ' + (typeof SharedArrayBuffer !== 'undefined') + ', isolated ' + window.crossOriginIsolated + ', ' + navigator.hardwareConcurrency + ' cores, ' + navigator.userAgent);
-  if(config.menu) askMenu(start); else start();
+  if(query.has('ended')) document.getElementById('ended').style.display = 'block';
+  if(config.menu || query.has('ended')) askMenu(start); else start();
 });
 
 function start()

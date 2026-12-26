@@ -14,6 +14,7 @@
 #include <emscripten.h>
 #include <emscripten/html5.h>
 #include <emscripten/threading.h>
+#include <GLES3/gl3.h>
 #include <pthread.h>
 #include <atomic>
 #include <cstdarg>
@@ -29,6 +30,7 @@
 #include <unistd.h>
 
 extern "C" unsigned nuance_game_frame_count(void);
+extern "C" void nuance_pause_now(void);
 
 namespace {
 
@@ -45,7 +47,10 @@ struct Shared
   std::atomic<uint32_t> gameFrames;  // 20: frames the game has asked to show
   std::atomic<uint32_t> audioLost;   // 24: frames dropped because the ring was full
   uint32_t ringFrames;               // 28
-  int16_t ring[kRingFrames * 2];     // 32: stereo
+  std::atomic<int32_t> pause;        // 32: set by the page to stop the game, cleared to go on
+  std::atomic<int32_t> paused;       // 36: 1 once it stands still and nothing more is drawn
+  int32_t spare[6];
+  int16_t ring[kRingFrames * 2];     // 64: stereo
 };
 Shared shared;
 
@@ -53,7 +58,7 @@ char **options;
 int numOptions;
 const char *gamePath;
 char optionValue[256];
-double seconds, startMs, nextMs;
+double seconds, startMs, nextMs, pausedAt;
 retro_hw_render_callback *hwRender;
 bool bPage;
 
@@ -137,6 +142,27 @@ int16_t InputState(unsigned port, unsigned device, unsigned, unsigned id)
 
 void Frame()
 {
+  if(shared.pause.load())
+  {
+    if(!shared.paused.load())
+    {
+      const double from = emscripten_get_now();
+      nuance_pause_now();
+      if(bPage) glFinish(); // iOS ends a page that has drawing under way when it is suspended
+      pausedAt = emscripten_get_now();
+      fprintf(stderr, "wasm_host: paused at game frame %u, in %.1f ms\n", nuance_game_frame_count(), pausedAt - from);
+      shared.paused.store(1);
+    }
+    emscripten_set_main_loop_timing(EM_TIMING_SETTIMEOUT, 50);
+    return;
+  }
+  if(shared.paused.load())
+  {
+    shared.paused.store(0);
+    const double now = emscripten_get_now();
+    startMs += now - pausedAt; nextMs = now;
+    fprintf(stderr, "wasm_host: going on after %.1f s\n", (now - pausedAt) / 1000.0);
+  }
   retro_run();
   shared.retroFrames.fetch_add(1, std::memory_order_relaxed);
   shared.gameFrames.store(nuance_game_frame_count(), std::memory_order_relaxed);

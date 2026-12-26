@@ -306,11 +306,35 @@ Scripted runs of 270 s, back to back, web view against the native Mac core:
   cannot show a shortfall: an MPE that falls behind has its count moved on
   (`mostAhead` in mpe_threads.cpp), so it reads as the target either way.
 - Heat went from 0 to 1 within minutes and to 2 (of 3) after about 25 minutes.
-- **Leaving the app ends the page.** iOS suspends it, and on the way back
-  WebKit kills the web process: "Received invalid IPC message:
-  RemoteGraphicsContextGL_CopyNativeImage". The core must pause first.
+- **Leaving the app could end the page**: WebKit killed the web process,
+  "Received invalid IPC message: RemoteGraphicsContextGL_CopyNativeImage".
+  Now it pauses first: see "Pause and resume".
 - iOS logs the web process for using over 50% of a core for 180 s; the action
   taken was "none".
+
+## Pause and resume (iPhone, 2026-12-26)
+
+When the app is about to leave the front, it asks the page to pause
+(`nuancePause`). The host then stops the core at once (`nuance_pause_now`,
+`src/libretro.cpp`: the threads parked, no disc read under way), finishes all
+drawing and says so; only then does the app let iOS suspend it. That takes
+under 40 ms, plus up to half a second for the sound. Coming back shows
+"Paused" and goes on at a tap.
+
+- A suspended app's server is dead when it wakes. It is closed on the way out
+  and opened on the same port on the way back, tried again until the port is
+  free. Disc reads that fail are tried again for ten seconds.
+- If iOS ends the web process anyway, the page starts afresh with a line that
+  says so. The game in progress is lost: there are no save states.
+
+Tempest 3000, left for Settings and returned to by `devicectl`: with the pause
+10 of 10 trips of 5 s to 2 minutes went on, with sound, at the same frame
+rate. Without it 1 of 3 trips ended the page, 30 s after leaving. A web process
+ended on purpose while away gives the fresh start. Switches of the test app:
+`-go-on`, `-no-pause`, `-kill-away`.
+
+Not tried: the screen locked, a phone call, heavier apps (iOS may want the
+600 MB back), absences over two minutes, leaving while the game loads.
 
 ## Console pace (2026-12-25)
 

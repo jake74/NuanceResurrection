@@ -12,6 +12,7 @@
 #include "libchdr/chd.h"
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
+#include <unistd.h>
 #endif
 
 #if defined(_MSC_VER)
@@ -93,7 +94,9 @@ public:
     if (offset >= size) return 0;
     if (count > size - offset) count = (size_t)(size - offset);
     NuanceDiscSize(path.c_str()); // opens it on this thread, if it has not been
-    const int got = NuanceDiscRead(path.c_str(), (double)offset, dst, (int)count);
+    // An app that has just come back to the front may still be opening its server.
+    int got = -1;
+    for (int tries = 0; tries < 40 && (got = NuanceDiscRead(path.c_str(), (double)offset, dst, (int)count)) < 0; tries++) usleep(250000);
     if (got < 0) { bad = true; return 0; }
     return (size_t)got;
   }

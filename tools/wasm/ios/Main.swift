@@ -4,7 +4,7 @@
 // in the app: it is Documents/game.iso.
 //
 // Opened by hand it shows a menu. For a measured run, start it with
-//   -seconds <n> -tag <name> [-option key=value]... [-env NAME=value]... [-volume <0..1>]
+//   -seconds <n> -tag <name> [-option key=value]... [-env NAME=value]... [-volume <0..1>] [-go-on] [-no-pause] [-kill-away]
 // Everything reported goes to Documents/<tag>.log ("hand" from the menu).
 import AVFoundation
 import Network
@@ -12,7 +12,7 @@ import SwiftUI
 import WebKit
 
 struct Options {
-  var seconds = 0.0, tag = "hand", options: [String] = [], volume = 0.5, menu = true
+  var seconds = 0.0, tag = "hand", options: [String] = [], volume = 0.5, menu = true, goOn = false, noPause = false, killAway = false
   var env = ["NUANCE_ARM64_JIT": "1", "NUANCE_MPE_THREADS": "1", "NUANCE_PERF": "1"]
   init() {
     var args = Array(CommandLine.arguments.dropFirst()).makeIterator()
@@ -22,13 +22,16 @@ struct Options {
       case "-tag": tag = args.next() ?? tag
       case "-option": options.append(args.next() ?? "")
       case "-env": let p = (args.next() ?? "").split(separator: "=", maxSplits: 1).map(String.init); if p.count == 2 { env[p[0]] = p[1] }
+      case "-go-on": goOn = true // back in front: go on without a tap
+      case "-kill-away": killAway = true // end the web process on the way back, as iOS may do
+      case "-no-pause": noPause = true // as before pausing was written, to compare
       case "-volume": volume = Double(args.next() ?? "") ?? 0
       default: break
       }
     }
   }
 }
-let options = Options()
+var options = Options()
 let documents = URL.documentsDirectory
 
 struct Reply { var status = 200, headers: [String: String] = [:], body = Data() }
@@ -71,11 +74,18 @@ func parseRange(_ value: String?) -> (UInt64, UInt64)? {
 final class Server {
   let listener: NWListener
   let queue = DispatchQueue(label: "server", attributes: .concurrent)
-  init(ready: @escaping (UInt16) -> Void) throws {
+  init(port: UInt16, ready: @escaping (UInt16) -> Void, failed: @escaping (String) -> Void) throws {
     let parameters = NWParameters.tcp
-    parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+    parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port) ?? .any)
+    parameters.allowLocalEndpointReuse = true
     listener = try NWListener(using: parameters)
-    listener.stateUpdateHandler = { [listener] in if case .ready = $0 { let port = listener.port!.rawValue; DispatchQueue.main.async { ready(port) } } }
+    listener.stateUpdateHandler = { [listener] state in
+      switch state {
+      case .ready: let port = listener.port!.rawValue; DispatchQueue.main.async { ready(port) }
+      case .waiting(let e), .failed(let e): listener.cancel(); DispatchQueue.main.async { failed("\(e)") }
+      default: break
+      }
+    }
     listener.newConnectionHandler = { [queue] c in c.start(queue: queue); Server.receive(c, Data()) }
     listener.start(queue: queue)
   }
@@ -99,7 +109,8 @@ final class Server {
 
 final class Run: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
   let view: WKWebView, began = Date()
-  var server: Server?, log: FileHandle?, shots = 0
+  var server: Server?, port: UInt16 = 0, serving = 0, log: FileHandle?, shots = 0
+  var grace = UIBackgroundTaskIdentifier.invalid, bEnded = false, bAway = false, bPaused = false
 
   func write(_ kind: String, _ text: String) { log?.write(Data(String(format: "%8.2f %@: %@\n", Date().timeIntervalSince(began), kind, text).utf8)) }
 
@@ -121,13 +132,70 @@ final class Run: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     UIApplication.shared.isIdleTimerDisabled = true
     try? AVAudioSession.sharedInstance().setCategory(.playback, options: .mixWithOthers)
     try? AVAudioSession.sharedInstance().setActive(true)
-    do { server = try Server { [self] port in view.load(URLRequest(url: URL(string: "http://localhost:\(port)/")!)) } }
-    catch { write("app", "no server: \(error)") }
+    serve { [self] in view.load(URLRequest(url: URL(string: "http://localhost:\(port)/")!)) }
+    let center = NotificationCenter.default
+    center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [self] _ in leave() }
+    center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [self] _ in write("app", "in the background"); if bPaused { closeServer() } }
+    center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [self] _ in comeBack() }
     Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [self] _ in
       let p = ProcessInfo.processInfo
       write("use", "heat \(p.thermalState.rawValue) of 3, low power mode \(p.isLowPowerModeEnabled), app \(UIApplication.shared.applicationState == .active ? "in front" : "not in front")")
     }
     if !options.menu { Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [self] _ in shot() } }
+  }
+
+  // The page keeps its address, so the server keeps its port.
+  // The old one's port can take a moment to come free. A server that a later
+  // call has replaced says nothing more.
+  func serve(_ then: @escaping () -> Void) {
+    serving += 1
+    let mine = serving
+    let again: (String) -> Void = { [self] why in
+      guard mine == serving else { return }
+      write("app", "no server yet: \(why)")
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [self] in if mine == serving { serve(then) } }
+    }
+    do { server = try Server(port: port, ready: { [self] p in if mine == serving { port = p; write("app", "server on port \(p)"); then() } }, failed: again) }
+    catch { again("\(error)") }
+  }
+  func closeServer() { serving += 1; server?.listener.cancel(); server = nil }
+
+  // On the way out the game is stopped and all drawing finished before iOS
+  // suspends the app: WebKit ends a page that was drawing. A suspended app's
+  // server is dead when it wakes, so it is closed and opened again.
+  func leave() {
+    guard !options.noPause, !bAway else { return }
+    bAway = true
+    write("app", "leaving")
+    if grace == .invalid { grace = UIApplication.shared.beginBackgroundTask(withName: "pause") { [self] in write("app", "out of time to pause"); endGrace() } }
+    view.evaluateJavaScript("nuancePause('leaving')") { [self] _, error in if let error { write("app", "could not ask for a pause: \(error)"); endGrace() } }
+  }
+  func endGrace() {
+    if grace != .invalid { UIApplication.shared.endBackgroundTask(grace); grace = .invalid }
+  }
+  func paused() {
+    // For a banner or Control Centre the app is still in front, and is not suspended.
+    guard bAway else { return }
+    bPaused = true
+    if UIApplication.shared.applicationState == .background { closeServer() }
+    endGrace()
+  }
+  func comeBack() {
+    guard bAway else { return }
+    bAway = false; bPaused = false
+    write("app", "back in front")
+    endGrace()
+    if options.killAway { options.killAway = false; view.perform(NSSelectorFromString("_killWebContentProcess")) }
+    try? AVAudioSession.sharedInstance().setActive(true)
+    if bEnded { restart(); return }
+    let goOn: () -> Void = { [self] in if options.goOn { view.evaluateJavaScript("nuanceResume('back')") } }
+    if server == nil { serve(goOn) } else { goOn() }
+  }
+  // The game is gone with the web process; the page starts afresh and says so.
+  func restart() {
+    bEnded = false
+    closeServer()
+    serve { [self] in view.load(URLRequest(url: URL(string: "http://localhost:\(port)/?ended=1")!)) }
   }
 
   func shot() {
@@ -140,10 +208,15 @@ final class Run: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
   func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
     guard let body = message.body as? [String: Any], let kind = body["kind"] as? String, let text = body["text"] as? String else { return }
     write(kind, text)
+    if kind == "paused" { paused() }
     if kind == "done" { shot() }
   }
   func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { write("app", "page failed: \(error)") }
-  func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { write("app", "the web process ended") }
+  func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+    write("app", "the web process ended")
+    bEnded = true
+    if UIApplication.shared.applicationState == .active && !bAway { restart() }
+  }
 }
 
 struct Web: UIViewRepresentable {
