@@ -1387,15 +1387,20 @@ static void ReleaseEmuThread()
 
 // For a frontend that is about to be suspended by its system: stops the
 // emulation now rather than 300 ms after the last retro_run, and returns once
-// it stands still and no disc read is under way. The next retro_run goes on.
+// it stands still, no disc read is under way and changed saves are in their
+// files: a suspended app may never run again. The next retro_run goes on.
 extern "C" void nuance_pause_now(void)
 {
-    if (!emuThreaded)
+    if (!game_loaded)
         return;
-    emuLastRunCallUs.store(0);
-    while (!emuParked.load())
-        usleep(100);
+    if (emuThreaded) {
+        emuLastRunCallUs.store(0);
+        while (!emuParked.load())
+            usleep(100);
+    }
     MediaFinishReadAhead();
+    nuonEnv.flashEEPROM.SaveIfChanged();
+    t3kScores::Tick(true);
 }
 
 // Holds the emulation thread at a step boundary for as long as it lives (or

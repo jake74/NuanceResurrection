@@ -22,7 +22,7 @@ target_link_options(nuance_libretro PRIVATE
     -sOFFSCREENCANVAS_SUPPORT=1
     -sFORCE_FILESYSTEM=1
     -lnodefs.js
-    -sEXPORTED_RUNTIME_METHODS=wasmMemory,HEAP32,HEAPU32,HEAP16
+    -sEXPORTED_RUNTIME_METHODS=wasmMemory,HEAP32,HEAPU32,HEAP16,FS
     "SHELL:--pre-js ${NUANCE_WASM_DIR}/pre.js"
     "SHELL:--embed-file ${CMAKE_CURRENT_SOURCE_DIR}/bios.cof@/sys/bios.cof"
     "SHELL:--embed-file ${CMAKE_CURRENT_SOURCE_DIR}/minibios.cof@/sys/minibios.cof"

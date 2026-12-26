@@ -1,5 +1,6 @@
 #include "basetypes.h"
 #include <cstdio>
+#include <string>
 #include "FlashEEPROM.h"
 
 void FlashEEPROM::WriteData(uint32 address, uint32 data1)
@@ -314,19 +315,28 @@ void FlashEEPROM::SaveIfChanged()
   if(bDirty && saveFileName[0])
   {
     bDirty = false; // before the write: a change made meanwhile is saved next time
-    SaveToFile(saveFileName);
+    if(!SaveToFile(saveFileName))
+      bDirty = true;
   }
 }
 
-void FlashEEPROM::SaveToFile(const char * const fileName)
+// Written beside the old file and then put in its place, so that nobody ever
+// finds half a save there: not after a crash, and not a page that looks at the
+// file while it is being written (the WebAssembly build).
+bool FlashEEPROM::SaveToFile(const char * const fileName)
 {
+  const std::string tmp = std::string(fileName) + ".tmp";
   FILE *outFile;
-  if(fopen_s(&outFile,fileName,"wb") == 0)
+  if(fopen_s(&outFile,tmp.c_str(),"wb") != 0)
+    return false;
+  const bool bWritten = fwrite(eeprom,1,DEFAULT_EEPROM_SIZE,outFile) == DEFAULT_EEPROM_SIZE;
+  if(fclose(outFile) != 0 || !bWritten)
   {
-    for(uint32 i = 0; i < DEFAULT_EEPROM_SIZE; i++)
-    {
-      fputc((int)(eeprom[i]),outFile);
-    }
-    fclose(outFile);
+    remove(tmp.c_str());
+    return false;
   }
+#ifdef _WIN32
+  remove(fileName); // rename does not replace a file there
+#endif
+  return rename(tmp.c_str(),fileName) == 0;
 }

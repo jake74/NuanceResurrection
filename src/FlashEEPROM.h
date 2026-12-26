@@ -93,7 +93,7 @@ public:
 
   //File functions
   void LoadFromFile(const char * const fileName);
-  void SaveToFile(const char * const fileName);
+  bool SaveToFile(const char * const fileName);
 
 private:
   char saveFileName[1024] = {};

@@ -108,6 +108,44 @@ private:
   const uint64_t size;
   std::atomic<bool> bad{false};
 };
+
+// The same as a file libchdr can read from. It asks for a hunk at a time, a few
+// kilobytes, and each question of the host costs far more than the bytes do, so
+// more is fetched than was asked for. ChdImage's lock covers this.
+struct HostFile
+{
+  HostFile(const char* const path, const uint64_t s) : image(path, s), size(s) {}
+  HostImage image;
+  const uint64_t size;
+  uint64_t at = 0, from = 0;
+  std::vector<uint8_t> ahead;
+  static constexpr size_t kAhead = 256 * 1024;
+
+  static uint64_t Size(void* const file) { return ((HostFile*)file)->size; }
+  static int Close(void* const file) { delete (HostFile*)file; return 0; }
+  static int Seek(void* const file, const int64_t offset, const int whence)
+  {
+    HostFile& f = *(HostFile*)file;
+    f.at = (whence == SEEK_SET ? 0 : whence == SEEK_CUR ? f.at : f.size) + offset;
+    return 0;
+  }
+  static size_t Read(void* const dst, const size_t unit, const size_t count, void* const file)
+  {
+    HostFile& f = *(HostFile*)file;
+    const size_t wanted = unit * count;
+    if (wanted == 0) return 0;
+    if (f.at < f.from || f.at + wanted > f.from + f.ahead.size()) {
+      f.ahead.resize(std::max(wanted, kAhead));
+      f.from = f.at;
+      f.ahead.resize(f.image.read(f.at, f.ahead.data(), f.ahead.size()));
+    }
+    const size_t got = std::min(wanted, f.ahead.size());
+    memcpy(dst, f.ahead.data() + (f.at - f.from), got);
+    f.at += got;
+    return got / unit;
+  }
+};
+const core_file_callbacks hostFileCalls = { HostFile::Size, HostFile::Read, HostFile::Close, HostFile::Seek };
 }
 #endif
 
@@ -151,7 +189,12 @@ public:
   static std::shared_ptr<ChdImage> Open(const char* const path)
   {
     chd_file* chd = nullptr;
+#ifdef __EMSCRIPTEN__
+    // A failed open closes the file.
+    const chd_error err = chd_open_core_file_callbacks(&hostFileCalls, new HostFile(path, (uint64_t)NuanceDiscSize(path)), CHD_OPEN_READ, nullptr, &chd);
+#else
     const chd_error err = chd_open(path, CHD_OPEN_READ, nullptr, &chd);
+#endif
     if (err != CHDERR_NONE) {
       fprintf(stderr, "chd_open(%s) failed: %s\n", path, chd_error_string(err));
       return nullptr;
@@ -272,7 +315,15 @@ std::shared_ptr<DiscImage> OpenDiscImage(const char* const path)
 #ifdef __EMSCRIPTEN__
   {
     const double size = NuanceDiscSize(path);
-    if (size >= 0) return std::make_shared<HostImage>(path, (uint64_t)size);
+    if (size >= 0) {
+      std::shared_ptr<DiscImage> plain = std::make_shared<HostImage>(path, (uint64_t)size);
+      char magic[8] = {};
+      if (plain->read(0, magic, sizeof(magic)) != sizeof(magic) || memcmp(magic, "MComprHD", sizeof(magic)) != 0)
+        return plain;
+      std::shared_ptr<DiscImage> chd = ChdImage::Open(path);
+      if (chd) { g_openChd = chd; g_openPath = path; }
+      return chd;
+    }
   }
 #endif
 
