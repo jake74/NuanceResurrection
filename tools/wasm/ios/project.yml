@@ -1,0 +1,24 @@
+# The WebAssembly build as an iPhone test app. ios/build.sh makes the project.
+name: NagoriTest
+options: { bundleIdPrefix: gg.dekiru, deploymentTarget: { iOS: "17.0" } }
+targets:
+  NagoriTest:
+    type: application
+    platform: iOS
+    sources:
+      - Main.swift
+      - { path: web, type: folder, buildPhase: resources }
+      - { path: core, type: folder, buildPhase: resources }
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: Nagori Test
+        UILaunchScreen: {}
+        UIFileSharingEnabled: true
+        NSAppTransportSecurity: { NSAllowsLocalNetworking: true }
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        UIRequiresFullScreen: true
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: gg.dekiru.nagori3k.wasmtest
+      SWIFT_VERSION: "5.0"
+      TARGETED_DEVICE_FAMILY: "1,2"

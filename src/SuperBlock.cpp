@@ -506,7 +506,11 @@ bool SuperBlock::EmitCodeBlock(NativeCodeCache &codeCache, const bool bContainsB
 #else
     const uint32 emittedBytes = (uint32)(codeCache.GetEmitPointer() - entryPoint);
 #endif
+#ifdef USE_WASM_JIT
+    codeCache.ReleaseBuffer(codeCache.wasmEntryPoint, startAddress, exitAddress, emittedBytes, packetsProcessed, numLiveInstructions, compileType, nextDelayCounter,4);
+#else
     codeCache.ReleaseBuffer((NativeCodeCacheEntryPoint)entryPoint, startAddress, exitAddress, emittedBytes, packetsProcessed, numLiveInstructions, compileType, nextDelayCounter,4);
+#endif
     return codeCache.IsBeyondThreshold();
   }
 
@@ -597,7 +601,11 @@ NativeCodeCacheEntryPoint SuperBlock::CompileBlock(const uint32 address, NativeC
       return (NativeCodeCacheEntryPoint)((a64EmitFailure == A64_EMIT_NO_ROOM) ? 0 : -1);
     }
 #endif
+#ifdef USE_WASM_JIT
+    return codeCache.wasmEntryPoint;
+#else
     return entryPoint;
+#endif
   }
   else
   {

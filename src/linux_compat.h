@@ -281,6 +281,8 @@ inline int FlushInstructionCache(void*, void* addr, size_t size) {
     // link time. sys_icache_invalidate is what the platform offers instead,
     // and on x86 it is a no-op the same way the builtin is.
     sys_icache_invalidate(addr, size);
+#elif defined(__EMSCRIPTEN__)
+    (void)addr; (void)size; // no code is ever run from memory there
 #else
     __builtin___clear_cache((char*)addr, (char*)addr + size);
 #endif
@@ -351,7 +353,8 @@ inline unsigned int __popcnt(unsigned int x) {
 // straight onto adcs/sbcs; otherwise fall back to a portable wide-add (which
 // compilers also lower to adcs/sbcs) so older toolchains such as the libretro
 // buildbot's GCC 9 - which has neither __has_builtin nor the builtins - work.
-#if defined(__aarch64__) || defined(_M_ARM64) || defined(__arm__)
+// WebAssembly has the SSE headers (Emscripten's) but not these two.
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__arm__) || defined(__EMSCRIPTEN__)
 #if defined(__has_builtin)
 #  if __has_builtin(__builtin_addc) && __has_builtin(__builtin_subc)
 #    define NUANCE_HAVE_BUILTIN_CARRY 1

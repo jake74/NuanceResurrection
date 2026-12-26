@@ -12,6 +12,10 @@
 #ifdef USE_A64_JIT
 #include "a64_emit.h"
 #endif
+#ifdef USE_WASM_JIT
+#include <atomic>
+#include <vector>
+#endif
 
 #define DEFAULT_CODE_BUFFER_BYTES (8U*1024U*1024U)
 //#define DEFAULT_NUM_TLB_ENTRIES (16384U)
@@ -648,6 +652,18 @@ public:
 #endif
 
 #ifdef USE_A64_JIT
+#ifdef USE_WASM_JIT
+  // WebAssembly code generation state (nativecodecache_wasm.cpp), under the
+  // Arm64 backend's names. An entry point is a slot in the function table of
+  // the thread that compiled the block; wasmSlots are those in use.
+  class WasmBlock* wasmBlock = nullptr;
+  std::vector<uint32> wasmSlots;
+  int wasmOwner = -1;                         // the thread whose table they are in
+  std::atomic<bool> wasmFlushed{false};       // Flush() came from another thread: the owner frees the slots
+  NativeCodeCacheEntryPoint wasmEntryPoint = nullptr; // of the block A64_EndBlock made last
+  void WasmFlush();
+  bool WasmAdopt();
+#else
   // Arm64 code generation state (nativecodecache_a64.cpp). A block is assembled
   // into a64Code and only copied into the code buffer by A64_EndBlock, so a
   // block that fails part-way leaves the buffer untouched.
@@ -655,6 +671,8 @@ public:
   asmjit::a64::Assembler* a64As = nullptr;
   asmjit::Label a64Labels[MAX_A64_LABELS];
   bool a64LabelBound[MAX_A64_LABELS] = {};
+  asmjit::Label A64_GetLabel(uint32 labelIndex);
+#endif
   uint32 a64Failure = A64_EMIT_OK;
   const char* a64FailReason = nullptr;
 
@@ -668,7 +686,6 @@ public:
   uint32 A64_Failure() const { return a64Failure; }
   const char* A64_FailReason() const { return a64FailReason; }
   void A64_BindLabel(uint32 labelIndex);
-  asmjit::Label A64_GetLabel(uint32 labelIndex);
   // ebx = bankPtrTable[ebx / 4], a 64-bit load (see Emit_LoadBankPtr in EmitMEM.cpp).
   void A64_LoadBankPtr(uintptr_t table);
 #endif

@@ -4,6 +4,19 @@ project(Nuance CXX C)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_C_STANDARD 11)
 
+# The whole core as WebAssembly, for a web view where no machine code may be
+# made (docs/wasm-port.md). Configured with emcmake; nothing here changes any
+# other build. Threads and 128-bit vectors are part of every object file's
+# target, so the flags go to the bundled libraries too.
+if(EMSCRIPTEN)
+    set(NUANCE_WASM ON)
+    set(BUILD_LIBRETRO ON CACHE BOOL "" FORCE)
+    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -pthread -msimd128")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -pthread -msimd128")
+else()
+    set(NUANCE_WASM OFF)
+endif()
+
 # Find SDL2 and OpenGL. SDL2 is a standalone-only dependency (windowing +
 # audio); the libretro core uses neither, so don't require it for that build
 # (the libretro Windows/MinGW CI has no SDL2 in its sysroot).
@@ -30,7 +43,7 @@ else()
     set(NUANCE_APPLE_MOBILE OFF)
 endif()
 
-if(ANDROID OR NUANCE_APPLE_MOBILE)
+if(ANDROID OR NUANCE_APPLE_MOBILE OR NUANCE_WASM)
     set(NUANCE_GLES ON)
 else()
     set(NUANCE_GLES OFF)
@@ -231,7 +244,9 @@ set(NUANCE_SOURCES
     $<IF:$<PLATFORM_ID:Windows>,,src/NuanceUI.cpp>
     $<$<BOOL:${NUANCE_X86_64}>:src/asmjit_emit.cpp>
     $<$<BOOL:${NUANCE_ARM64_JIT}>:src/nativecodecache_a64.cpp>
-    $<$<BOOL:${NUANCE_ARM64_JIT}>:src/a64_difftest.cpp>
+    $<$<OR:$<BOOL:${NUANCE_ARM64_JIT}>,$<BOOL:${NUANCE_WASM}>>:src/a64_difftest.cpp>
+    $<$<BOOL:${NUANCE_WASM}>:src/nativecodecache_wasm.cpp>
+    $<$<BOOL:${NUANCE_WASM}>:src/wasm_emit.cpp>
 )
 
 option(BUILD_LIBRETRO "Build libretro core instead of standalone" OFF)
@@ -246,8 +261,16 @@ if(BUILD_LIBRETRO)
     # build has no imgui (imgui_static is standalone-only) and pulling it in
     # dragged X11 headers into a build that has none on macOS.
     list(FILTER NUANCE_SOURCES EXCLUDE REGEX "NuanceMain|GLWindow|InputManager|NuanceUI|imgui_impl")
+  if(NUANCE_WASM)
+    # A WebAssembly module cannot be loaded as a library by a frontend: the
+    # libretro core and a small frontend of its own are one program.
+    add_executable(nuance_libretro ${NUANCE_SOURCES} src/libretro.cpp tools/wasm/host.cpp)
+    set_target_properties(nuance_libretro PROPERTIES OUTPUT_NAME "nuance_wasm")
+    include(tools/wasm/link.cmake)
+  else()
     add_library(nuance_libretro SHARED ${NUANCE_SOURCES} src/libretro.cpp)
     set_target_properties(nuance_libretro PROPERTIES PREFIX "" OUTPUT_NAME "nuance_libretro")
+  endif()
     target_compile_definitions(nuance_libretro PRIVATE LIBRETRO)
     set(NUANCE_TARGET nuance_libretro)
 else()
@@ -295,6 +318,9 @@ target_compile_definitions(${NUANCE_TARGET} PRIVATE
     _LARGEFILE64_SOURCE
     $<$<BOOL:${NUANCE_X86_64}>:USE_ASMJIT>
     $<$<BOOL:${NUANCE_ARM64_JIT}>:USE_A64_JIT>
+    # The WebAssembly backend takes the Arm64 one's place and its names.
+    $<$<BOOL:${NUANCE_WASM}>:USE_A64_JIT>
+    $<$<BOOL:${NUANCE_WASM}>:USE_WASM_JIT>
     $<$<BOOL:${NUANCE_PERF_COUNTERS}>:NUANCE_PERF_COUNTERS=1>
     # Tells the sources they are building against OpenGL ES: no loader, no
     # fixed-function matrix stack, and a GLES2 hardware context to ask for.
@@ -337,7 +363,7 @@ target_link_libraries(${NUANCE_TARGET} PRIVATE
     # GLESv3 for the sized texture formats the video buffers use; the library
     # also carries the ES 2 entry points, so there is nothing else to link.
     # Apple has no such library - the same entry points live in a framework.
-    $<$<AND:$<BOOL:${NUANCE_GLES}>,$<NOT:$<BOOL:${NUANCE_APPLE_MOBILE}>>>:GLESv3>
+    $<$<AND:$<BOOL:${NUANCE_GLES}>,$<NOT:$<BOOL:${NUANCE_APPLE_MOBILE}>>,$<NOT:$<BOOL:${NUANCE_WASM}>>>:GLESv3>
     $<$<BOOL:${NUANCE_APPLE_MOBILE}>:${NUANCE_OPENGLES_FRAMEWORK}>
     # SDL2 is a standalone-only dependency (windowing + audio); the libretro core
     # uses neither. Guarding it out also avoids a CMP0004 hard error when the
@@ -346,8 +372,8 @@ target_link_libraries(${NUANCE_TARGET} PRIVATE
     $<$<NOT:$<BOOL:${BUILD_LIBRETRO}>>:${SDL2_LIBRARIES}>
     # Bionic has the pthread functions in libc itself and ships no libpthread
     # to link, so asking for one is an error rather than a no-op there.
-    $<$<AND:$<NOT:$<PLATFORM_ID:Windows>>,$<NOT:$<BOOL:${ANDROID}>>>:pthread>
-    $<$<NOT:$<PLATFORM_ID:Windows>>:dl>
+    $<$<AND:$<NOT:$<PLATFORM_ID:Windows>>,$<NOT:$<BOOL:${ANDROID}>>,$<NOT:$<BOOL:${NUANCE_WASM}>>>:pthread>
+    $<$<AND:$<NOT:$<PLATFORM_ID:Windows>>,$<NOT:$<BOOL:${NUANCE_WASM}>>>:dl>
     $<$<NOT:$<PLATFORM_ID:Windows>>:m>
 )
 

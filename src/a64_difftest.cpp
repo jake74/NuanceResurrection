@@ -23,6 +23,7 @@
 #ifdef USE_A64_JIT
 
 #include "basetypes.h"
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>

@@ -57,6 +57,18 @@ unsigned roundsAwake = 2;     // round a waiting loop before the first nap: the 
 unsigned longestNap3 = 50;    // the same of MPE3, which waits for the others' plain writes to memory
 unsigned limitNap = 100;      // us an MPE's thread sleeps when it is out of allowance
 
+// Reads and writes that need no ordering. Everywhere else C++ makes them plain
+// loads and stores. WebAssembly has only the strictest kind of atomic access,
+// which costs tens of ns once another thread reads the same line - and a turn
+// has ten: most of an MPE's time went on them. A plain access is what is meant.
+#ifdef __EMSCRIPTEN__
+template<class T> inline T Peek(const std::atomic<T> &a) { return *reinterpret_cast<const volatile T *>(&a); }
+template<class T, class V> inline void Poke(std::atomic<T> &a, const V v) { *reinterpret_cast<volatile T *>(&a) = (T)v; }
+#else
+template<class T> inline T Peek(const std::atomic<T> &a) { return a.load(std::memory_order_relaxed); }
+template<class T, class V> inline void Poke(std::atomic<T> &a, const V v) { a.store((T)v, std::memory_order_relaxed); }
+#endif
+
 thread_local int tMpe = -1; // which MPE's thread this is
 thread_local int tDepth = 0;
 
@@ -88,7 +100,7 @@ void Enter(const int i)
 }
 
 inline bool Going(const int i) { return *(const volatile uint32 *)&nuonEnv.mpe[i].mpectl & MPECTRL_MPEGO; }
-inline bool HasAllowance(const int i) { return slots[i].packets.load(std::memory_order_relaxed) < allowed.load(std::memory_order_relaxed); }
+inline bool HasAllowance(const int i) { return Peek(slots[i].packets) < Peek(allowed); }
 
 // Is an MPE going round a loop that waits for something? It is when it comes
 // back to an address with every register as it was: whatever ends the loop has
@@ -159,8 +171,8 @@ struct Pacer
     // and takes no more turns than each of the others that is running.
     for(int j = 0; j < 3; j++) if(!HasAllowance(j)) return false;
     if(!mpe3Pace || left > 0) return true;
-    for(int j = 0; j < 3; j++) if(Going(j) && !slots[j].napping.load(std::memory_order_seq_cst) && slots[j].turns.load(std::memory_order_relaxed) < seen[j] + mpe3Pace) return false;
-    for(int j = 0; j < 3; j++) seen[j] = slots[j].turns.load(std::memory_order_relaxed);
+    for(int j = 0; j < 3; j++) if(Going(j) && !slots[j].napping.load(std::memory_order_seq_cst) && Peek(slots[j].turns) < seen[j] + mpe3Pace) return false;
+    for(int j = 0; j < 3; j++) seen[j] = Peek(slots[j].turns);
     left = mpe3Pace;
     return true;
   }
@@ -201,11 +213,11 @@ void ThreadMain(const int i)
     // Out of allowance, the wait is for the clock: sleep. Halted, or MPE3
     // waiting for the others' turns, it may be over at once: look for a while first.
     unsigned looks = 0;
-    while(!pacer.MayRun(i) && !bPause.load(std::memory_order_relaxed))
+    while(!pacer.MayRun(i) && !Peek(bPause))
     {
       me.spins++;
       if(HasAllowance(i) && looks++ < idleLooks) Relax();
-      else if(longestNap && Held(i) && (Going(i) || bNaps.load(std::memory_order_relaxed)))
+      else if(longestNap && Held(i) && (Going(i) || Peek(bNaps)))
       {
         me.naps++;
         me.held.store(true, std::memory_order_seq_cst);
@@ -216,17 +228,17 @@ void ThreadMain(const int i)
       }
       else { me.sleeps++; usleep(HasAllowance(i) ? 20 : limitNap); }
     }
-    if(bPause.load(std::memory_order_relaxed)) continue;
+    if(Peek(bPause)) continue;
 
     Enter(i);
     while(pacer.MayRun(i))
     {
       mpe.FetchDecodeExecute();
-      uint64 run = me.packets.load(std::memory_order_relaxed) + mpe.cycleCounter;
-      const uint64 limit = allowed.load(std::memory_order_relaxed);
+      uint64 run = Peek(me.packets) + mpe.cycleCounter;
+      const uint64 limit = Peek(allowed);
       if(limit != ~0ull && run + mostAhead < limit) run = limit - mostAhead;
-      me.packets.store(run, std::memory_order_relaxed);
-      me.turns.store(me.turns.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+      Poke(me.packets, run);
+      Poke(me.turns, Peek(me.turns) + 1);
       if(i == 3) pacer.left--;
       const bool bWaiting = watch.Waiting(mpe);
       if(*(const volatile uint32 *)&nuonEnv.pendingCommRequests && CommCanMove())
@@ -234,8 +246,8 @@ void ThreadMain(const int i)
         MpeExclusive exclusive;
         if(nuonEnv.pendingCommRequests) DoCommBusController();
       }
-      if(bPause.load(std::memory_order_relaxed)) break;
-      if(bWaiting && longestNap && bNaps.load(std::memory_order_relaxed))
+      if(Peek(bPause)) break;
+      if(bWaiting && longestNap && Peek(bNaps))
       {
         // An MPE that naps is not waited for (Pacer), but from the moment that
         // something is done to it, it is again: MPE3 must not gain on it then.
@@ -251,9 +263,9 @@ void ThreadMain(const int i)
         // About as many turns as it would have taken.
         MediaSkipTicks(i, 2 * std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
         Enter(i);
-        if(bPause.load(std::memory_order_relaxed)) break;
+        if(Peek(bPause)) break;
       }
-      if(bStop.load(std::memory_order_relaxed)) { Leave(i); Enter(i); }
+      if(Peek(bStop)) { Leave(i); Enter(i); }
     }
     Leave(i);
   }
@@ -290,15 +302,15 @@ void MpeNoteFrame(const bool bLate) // called in an exclusive
   {
     if(now - lastLate < std::chrono::milliseconds(500))
     {
-      if(bNaps.load(std::memory_order_relaxed))
+      if(Peek(bNaps))
         awakeFor = now - awakeUntil < std::chrono::seconds(3) ? (awakeFor < 12 ? awakeFor * 2 : 12) : 3;
       awakeUntil = now + std::chrono::seconds(awakeFor);
-      bNaps.store(false, std::memory_order_relaxed);
+      Poke(bNaps, false);
     }
     lastLate = now;
   }
-  else if(!bNaps.load(std::memory_order_relaxed) && now >= awakeUntil)
-    bNaps.store(true, std::memory_order_relaxed);
+  else if(!Peek(bNaps) && now >= awakeUntil)
+    Poke(bNaps, true);
 }
 
 void MpeExclusiveBegin(const uint32 changes)
@@ -350,7 +362,7 @@ void MpeThreadsPause()
     while(!slots[i].parked.load(std::memory_order_seq_cst)) usleep(5);
 }
 
-void MpeThreadsAllow(const uint64 packets) { allowed.store(packets, std::memory_order_relaxed); }
+void MpeThreadsAllow(const uint64 packets) { Poke(allowed, packets); }
 
 void MpeThreadsNewGame()
 {
@@ -360,7 +372,7 @@ void MpeThreadsNewGame()
   allowed = 0;
 }
 
-uint64 MpeThreadsPackets(const int mpe) { return slots[mpe].packets.load(std::memory_order_relaxed); }
+uint64 MpeThreadsPackets(const int mpe) { return Peek(slots[mpe].packets); }
 
 void MpeThreadsReport(char * const text, const size_t size)
 {

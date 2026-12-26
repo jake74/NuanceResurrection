@@ -1864,6 +1864,10 @@ static std::mutex compileLock; // the compiler has state of its own that the MPE
 bool MPE::FetchDecodeExecute()
 {
   cycleCounter = 0;
+#ifdef USE_WASM_JIT
+  // Blocks can only be called on the thread that compiled them.
+  if(nativeCodeCache.WasmAdopt()) instructionCache->ClearCompiledStates();
+#endif
 #ifdef USE_A64_JIT
   if(!mpeThreads) a64DebugBlockMpe = mpeIndex; // whose turn it is, for the time split in the NUANCE_PERF report
   // and that this turn's own work is the dispatcher's, until a block, the

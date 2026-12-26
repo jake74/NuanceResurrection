@@ -26,7 +26,11 @@
 #undef Bool
 #endif
 
+// The WebAssembly backend (nativecodecache_wasm.cpp) stands in the Arm64
+// one's place and answers to the same names; it has no use for asmjit.
+#ifndef USE_WASM_JIT
 #include <asmjit/a64.h>
+#endif
 #include "X86EmitTypes.h"
 
 #define MAX_A64_LABELS 64

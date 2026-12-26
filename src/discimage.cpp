@@ -10,6 +10,9 @@
 #include <vector>
 
 #include "libchdr/chd.h"
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
 
 #if defined(_MSC_VER)
 #define ISO_FOPEN fopen
@@ -20,6 +23,89 @@
 #else
 #define ISO_FOPEN fopen
 #define ISO_FSEEK(f, off, w) fseeko(f, (off_t)(off), w)
+#endif
+
+#ifdef __EMSCRIPTEN__
+// The WebAssembly build (docs/wasm-port.md) keeps its files in memory, where
+// a disc image must not go: a phone has not got 700 MB to spare. A plain
+// image is therefore read where it lies, piece by piece, by JavaScript on the
+// calling thread: under node from the real file of that name, in a page by
+// HTTP range requests to that path. Both return -1 for a path that is not theirs.
+EM_JS(double, NuanceDiscSize, (const char *path), {
+  var name = UTF8ToString(path);
+  var discs = Module.nuanceDiscs || (Module.nuanceDiscs = {});
+  if(discs[name]) return discs[name].size;
+  try
+  {
+    if(typeof process !== 'undefined' && process.versions && process.versions.node)
+    {
+      var fs = require('fs');
+      var fd = fs.openSync(name, 'r');
+      discs[name] = { fd: fd, size: fs.fstatSync(fd).size };
+    }
+    else
+    {
+      if(name.indexOf('/disc/') !== 0) return -1;
+      var request = new XMLHttpRequest();
+      request.open('HEAD', name.substr(1), false);
+      request.send();
+      if(request.status !== 200) return -1;
+      discs[name] = { url: name.substr(1), size: Number(request.getResponseHeader('Content-Length')) };
+    }
+  }
+  catch(e) { return -1; }
+  return discs[name].size;
+});
+
+EM_JS(int, NuanceDiscRead, (const char *path, double offset, void *dst, int size), {
+  var disc = Module.nuanceDiscs[UTF8ToString(path)];
+  try
+  {
+    if(disc.fd !== undefined)
+    {
+      var chunk = Buffer.alloc(size);
+      var got = require('fs').readSync(disc.fd, chunk, 0, size, offset);
+      new Uint8Array(wasmMemory.buffer, dst, got).set(chunk.subarray(0, got));
+      return got;
+    }
+    var request = new XMLHttpRequest();
+    request.open('GET', disc.url, false);
+    request.responseType = 'arraybuffer';
+    request.setRequestHeader('Range', 'bytes=' + offset + '-' + (offset + size - 1));
+    request.send();
+    if(request.status !== 206 && request.status !== 200) return -1;
+    var bytes = new Uint8Array(request.response);
+    if(request.status === 200) bytes = bytes.subarray(offset, offset + size); // a server that ignores ranges
+    new Uint8Array(wasmMemory.buffer, dst, bytes.length).set(bytes);
+    return bytes.length;
+  }
+  catch(e) { return -1; }
+});
+
+namespace {
+class HostImage final : public DiscImage
+{
+public:
+  HostImage(const char* const p, const uint64_t s) : path(p), size(s) {}
+
+  size_t read(const uint64_t offset, void* const dst, size_t count) override
+  {
+    if (offset >= size) return 0;
+    if (count > size - offset) count = (size_t)(size - offset);
+    NuanceDiscSize(path.c_str()); // opens it on this thread, if it has not been
+    const int got = NuanceDiscRead(path.c_str(), (double)offset, dst, (int)count);
+    if (got < 0) { bad = true; return 0; }
+    return (size_t)got;
+  }
+
+  bool failed() const override { return bad; }
+
+private:
+  const std::string path;
+  const uint64_t size;
+  std::atomic<bool> bad{false};
+};
+}
 #endif
 
 namespace {
@@ -179,6 +265,13 @@ std::shared_ptr<DiscImage> OpenDiscImage(const char* const path)
   // away and came back leaves the old file handle useless.
   if (g_openChd && !g_openChd->failed() && g_openPath == path)
     return g_openChd;
+
+#ifdef __EMSCRIPTEN__
+  {
+    const double size = NuanceDiscSize(path);
+    if (size >= 0) return std::make_shared<HostImage>(path, (uint64_t)size);
+  }
+#endif
 
   FILE* const fp = ISO_FOPEN(path, "rb");
   if (!fp) return nullptr;

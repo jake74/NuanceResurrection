@@ -57,6 +57,13 @@ void NativeCodeCache::Init()
   }
 #endif
 
+#ifdef USE_WASM_JIT
+  // The buffer only keeps each block's WebAssembly bytes, and the count of
+  // them that says when to flush. Not from mmap, which there writes zeros
+  // over all of it: memory nobody has touched costs nothing.
+  ptrNativeCodeBuffer = (uint8 *)malloc(numBytes);
+#endif
+
   if(!ptrNativeCodeBuffer)
     ptrNativeCodeBuffer = (uint8 *)VirtualAlloc(NULL,numBytes,MEM_RESERVE | MEM_COMMIT,PAGE_EXECUTE_READWRITE/*PAGE_READWRITE*/); //!! pages are f.e. 64k wide, so this does not work
 
@@ -96,6 +103,8 @@ NativeCodeCache::~NativeCodeCache()
   {
 #ifdef _WIN32
     VirtualFree(ptrNativeCodeBuffer,0,MEM_RELEASE);
+#elif defined(USE_WASM_JIT)
+    free(ptrNativeCodeBuffer);
 #else
     // Not through the VirtualFree shim: it has no size to go by and unmaps a
     // fixed 64 MB, which is more than this mapping ever was.
@@ -130,7 +139,12 @@ bool NativeCodeCache::ReleaseBuffer(NativeCodeCacheEntryPoint entryPoint, uint32
   //newEntry.accessCount = 0;
 
   pageMap.UpdateEntry(newEntry);
+#ifdef USE_WASM_JIT
+  // The entry point is a slot in the function table, not a place in the buffer.
+  pEmitLoc += newUsedBytes;
+#else
   pEmitLoc = ((uint8 *)entryPoint) + newUsedBytes;
+#endif
   /*DWORD oldProtect;
   if (!VirtualProtect(entryPoint, newUsedBytes, PAGE_EXECUTE_READ, &oldProtect) || oldProtect != PAGE_READWRITE) //!! pages are f.e. 64k wide, so this does not work
   {
@@ -139,7 +153,9 @@ bool NativeCodeCache::ReleaseBuffer(NativeCodeCacheEntryPoint entryPoint, uint32
 #endif
   }*/
   // entryPoint is a function pointer and the shim takes void*
+#ifndef USE_WASM_JIT
   FlushInstructionCache(GetCurrentProcess(), (void *)entryPoint, newUsedBytes);
+#endif
 
   if(alignment)
   {
@@ -155,6 +171,9 @@ bool NativeCodeCache::ReleaseBuffer(NativeCodeCacheEntryPoint entryPoint, uint32
 void NativeCodeCache::Flush()
 {
   pageMap.Invalidate();
+#ifdef USE_WASM_JIT
+  WasmFlush();
+#endif
   const size_t usedBytes = (size_t)(pEmitLoc - ptrNativeCodeBuffer); // nothing beyond this was ever code
   pEmitLoc = ptrNativeCodeBuffer;
   /*DWORD oldProtect;
