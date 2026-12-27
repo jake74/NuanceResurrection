@@ -135,8 +135,9 @@ with their logs.
    measuring aid for this Mac. An iPhone app in front should not need it, but
    that is not tested, and what happens when the app goes to the background
    has to be handled in stage 2.
-4. The CRT scanline shader has a `while` loop, which WebGL refuses: the host
-   switches `nuance_scanlines` off in a page.
+4. The CRT scanline shader had a `while` loop, which WebGL refuses. It ran
+   once at most and is now an `if`. In a page the host answers "disabled" for
+   `nuance_scanlines` unless it is given, as the core's own default is on.
 5. `glMapBufferRange` as the core calls it fails in WebGL; the core falls back
    to `glTexSubImage2D` by itself (one line in the log).
 6. With a canvas, `main` cannot be moved off the page's thread by Emscripten
@@ -253,7 +254,7 @@ A module takes 62 us to make in the web view (18 us in node), one block each:
   for, but the clock also goes in steps of 1 ms instead of 0.02 and a 20 us
   sleep takes 1 ms. The threads are paced by both: 1576 game frames in 90 s
   against 2667 from localhost, same build and settings.
-- Runs longer than 5.5 minutes, other games, the scanline shader, saves (the
+- Runs longer than 5.5 minutes, other games, saves (the
   page keeps `/saves` in memory only), pausing, a second game in one session:
   not tried.
 - Memory: about 11 KB of the web process per compiled block, kept until the

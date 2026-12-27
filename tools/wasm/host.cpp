@@ -26,8 +26,10 @@
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <unistd.h>
+#include <deque>
 
 extern "C" unsigned nuance_game_frame_count(void);
 extern "C" void nuance_pause_now(void);
@@ -51,13 +53,16 @@ struct Shared
   std::atomic<int32_t> paused;       // 36: 1 once it stands still and nothing more is drawn
   std::atomic<int32_t> stickX;       // 40: the left stick, -32767 to 32767
   std::atomic<int32_t> stickY;       // 44
-  int32_t spare[4];
+  std::atomic<int32_t> optionsWaiting; // 48: changes the core has yet to take (nuance_host_option)
+  int32_t spare[3];
   int16_t ring[kRingFrames * 2];     // 64: stereo
 };
 Shared shared;
 
-char **options;
-int numOptions;
+std::deque<std::string> options; // key=value; of one given twice the first counts
+std::mutex changesLock;
+std::deque<std::string> changes; // the page's, on their way into the above
+char changeText[256];
 const char *gamePath;
 char optionValue[256];
 double seconds, startMs, nextMs, pausedAt;
@@ -75,6 +80,20 @@ void LogLine(enum retro_log_level, const char *fmt, ...)
 // Under node: the whole process, from whichever thread.
 void Quit(const int code) { MAIN_THREAD_EM_ASM({ process.exit($0); }, code); }
 
+// One change is taken each time the core asks, which is once a frame. So an
+// "erase" of the high scores is seen before the "keep" that follows it.
+bool TakeOptionChange()
+{
+  if(!shared.optionsWaiting.load()) return false;
+  std::lock_guard<std::mutex> lock(changesLock);
+  const std::string change = changes.front(), key = change.substr(0, change.find('=') + 1);
+  changes.pop_front();
+  for(auto it = options.begin(); it != options.end(); ) it = it->compare(0, key.size(), key) ? it + 1 : options.erase(it);
+  options.push_back(change);
+  shared.optionsWaiting.store((int32_t)changes.size());
+  return true;
+}
+
 uintptr_t CurrentFramebuffer() { return 0; } // the canvas
 
 bool Environment(unsigned cmd, void *data)
@@ -91,21 +110,21 @@ bool Environment(unsigned cmd, void *data)
       return true;
     case RETRO_ENVIRONMENT_SET_PIXEL_FORMAT: case RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS:
     case RETRO_ENVIRONMENT_SET_VARIABLES: case RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME: return true;
-    case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE: *(bool *)data = false; return true;
+    case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE: *(bool *)data = TakeOptionChange(); return true;
     case RETRO_ENVIRONMENT_GET_VARIABLE:
     {
       retro_variable * const var = (retro_variable *)data;
-      for(int i = 0; i < numOptions; i++)
+      for(const std::string &option : options)
       {
-        const char * const eq = strchr(options[i], '=');
-        if(eq && var->key && strlen(var->key) == (size_t)(eq - options[i]) && !strncmp(options[i], var->key, eq - options[i]))
+        const char * const text = option.c_str(), * const eq = strchr(text, '=');
+        if(eq && var->key && strlen(var->key) == (size_t)(eq - text) && !strncmp(text, var->key, eq - text))
         {
           snprintf(optionValue, sizeof(optionValue), "%s", eq + 1);
           var->value = optionValue;
           return true;
         }
       }
-      // The scanline shader has a loop that WebGL's rules do not allow.
+      // Off unless asked for: the core's own default is on.
       if(bPage && var->key && !strcmp(var->key, "nuance_scanlines")) { var->value = "disabled"; return true; }
       var->value = nullptr;
       return false;
@@ -334,6 +353,21 @@ void *HostThread(void *)
 
 extern "C" EMSCRIPTEN_KEEPALIVE void *nuance_host_shared(void) { return &shared; }
 
+// For the page to change a core option during play: it writes "key=value" at
+// nuance_host_option_text (up to 255 bytes and a zero), then calls this. The
+// core takes it with the next frame it runs, or, paused, once it goes on.
+extern "C" EMSCRIPTEN_KEEPALIVE char *nuance_host_option_text(void) { return changeText; }
+extern "C" EMSCRIPTEN_KEEPALIVE void nuance_host_option(void)
+{
+  const std::string change(changeText, strnlen(changeText, sizeof(changeText)));
+  if(change.find('=') == std::string::npos) return;
+  std::lock_guard<std::mutex> lock(changesLock);
+  // A slider leaves many: only the last counts.
+  if(!changes.empty() && changes.back().compare(0, change.find('=') + 1, change, 0, change.find('=') + 1) == 0 && changes.back().find("=erase") == std::string::npos) changes.back() = change;
+  else changes.push_back(change);
+  shared.optionsWaiting.store((int32_t)changes.size());
+}
+
 // Only starts the thread that does everything, and returns: in a page this
 // is the page's own thread, which must stay free (the runtime stays up).
 int main(int argc, char **argv)
@@ -345,7 +379,7 @@ int main(int argc, char **argv)
   }
   seconds = atof(argv[1]);
   gamePath = argv[2];
-  options = argv + 3; numOptions = argc - 3;
+  options.assign(argv + 3, argv + argc);
   shared.ringFrames = kRingFrames;
   bPage = EM_ASM_INT({ return typeof document !== 'undefined' ? 1 : 0; });
   chdir("/sys");

@@ -201,12 +201,9 @@ void main()
   vec2 uvw01 = uvw/windowRes;                                       // window/screen coords in 0..1,0..1
 
   // limit mask size
-  float tmp = min(windowRes.x,720.*4.);
-  while(tmp > 720.*3.) //!! not optimal yet, but good enough to look good on 1920x1080 and 4k screens at all kinds of resolutions
-  {
+  // (halved once at most, so no loop: WebGL does not take a while)
+  if(windowRes.x > 720.*3.) //!! not optimal yet, but good enough to look good on 1920x1080 and 4k screens at all kinds of resolutions
     uvw.x *= 0.5;
-    tmp *= 0.5;
-  }
   // limit scanline size
   if(windowRes.y > resy*2.)
     uvw.y *= resy*2./windowRes.y;
