@@ -49,7 +49,9 @@ struct Shared
   uint32_t ringFrames;               // 28
   std::atomic<int32_t> pause;        // 32: set by the page to stop the game, cleared to go on
   std::atomic<int32_t> paused;       // 36: 1 once it stands still and nothing more is drawn
-  int32_t spare[6];
+  std::atomic<int32_t> stickX;       // 40: the left stick, -32767 to 32767
+  std::atomic<int32_t> stickY;       // 44
+  int32_t spare[4];
   int16_t ring[kRingFrames * 2];     // 64: stereo
 };
 Shared shared;
@@ -134,8 +136,10 @@ size_t AudioBatch(const int16_t *data, size_t frames)
 
 void InputPoll() {}
 
-int16_t InputState(unsigned port, unsigned device, unsigned, unsigned id)
+int16_t InputState(unsigned port, unsigned device, unsigned index, unsigned id)
 {
+  if(!port && device == RETRO_DEVICE_ANALOG && index == 0 && id < 2)
+    return (int16_t)(id == 0 ? shared.stickX : shared.stickY).load(std::memory_order_relaxed);
   if(port || device != RETRO_DEVICE_JOYPAD || id > 15) return 0;
   return (shared.buttons.load(std::memory_order_relaxed) >> id) & 1;
 }
